@@ -1,0 +1,16 @@
+# vx_rls: small array, azimuth-only beamforming, rectangular window (window omitted).
+#   256 chirps x 8 RX x 4 TX x 64 range bins, 2 x 16 virtual array.
+import vx_rls
+
+data raw     = tensor:4,{2,64,8,256},INT16,0
+data doppler = virtual-tensor:4,{2,8,256,64},INT16,0
+data beams   = tensor:4,{4,16,64,64},INT16,0
+data hyp     = scalar:INT32,-1
+data num_tx  = scalar:INT32,4
+data rows    = scalar:INT32,2
+data mode    = scalar:INT32,0
+
+init raw @fill~i16~-500
+
+node org.rls.DopplerFFT   raw doppler null
+node org.rls.DDMABeamform doppler beams hyp num_tx rows mode null

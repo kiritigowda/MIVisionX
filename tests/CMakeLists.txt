@@ -105,6 +105,20 @@ if(VX_RPP_LIBRARY)
   endif()
 endif(VX_RPP_LIBRARY)
 
+# 3 - vx_rls Tests
+if(VX_RLS_LIBRARY)
+  add_test(NAME vx_rls_test
+            COMMAND ${RUNVX_EXECUTABLE}
+            -dump-profile file ${CMAKE_CURRENT_SOURCE_DIR}/vx_rls_tests/gdf/test_vx_rls.gdf
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
+  add_test(NAME vx_rls_azimuth_test
+            COMMAND ${RUNVX_EXECUTABLE}
+            -dump-profile file ${CMAKE_CURRENT_SOURCE_DIR}/vx_rls_tests/gdf/test_vx_rls_azimuth.gdf
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
+endif(VX_RLS_LIBRARY)
+
 # 7 - runvx Tests
 if(RUNVX_EXECUTABLE)
   add_test(NAME runvx_test

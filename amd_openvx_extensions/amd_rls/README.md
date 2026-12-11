@@ -1,0 +1,177 @@
+# AMD Radar & Lidar Sensing Extension (`vx_rls`)
+
+The AMD VX RLS extension (`vx_rls`) is an OpenVX module that adds radar (and, in future releases,
+lidar) signal-processing kernels to OpenVX graphs. Sensor-processing stages run as ordinary OpenVX
+nodes next to vision nodes: one graph, one scheduler, one memory model. On HIP builds the data
+cubes stay in GPU memory from node to node.
+
+The current release covers the core of a DDMA-MIMO (Doppler-division multiple access,
+multiple-input multiple-output) radar chain:
+
+```
+raw cube --DopplerFFT--> Doppler cube --DDMAMap--> virtual array --BeamformFFT--> beam cube
+                                     \----------------DDMABeamform (fused)-----------/
+```
+
+Load the extension at runtime with:
+
+```c
+vxLoadKernels(context, "vx_rls");
+```
+
+or, in a GDF file run by [RunVX](../../utilities/runvx/README.md#amd-runvx):
+
+```
+import vx_rls
+```
+
+> [!NOTE]
+> `vx_rls` supports the `CPU` and `HIP` backends. With the `OpenCL` backend it is built in
+> CPU-only mode.
+
+## Available kernels
+
+| Kernel name | Node helper | Description |
+|-------------|-------------|-------------|
+| `org.rls.DopplerFFT` | `vxExtRlsDopplerFFT` | Doppler (slow-time) FFT over the chirps of every range bin and RX channel, with an optional window |
+| `org.rls.DDMAMap` | `vxExtRlsDDMAMap` | DDMA demultiplexing: gathers each TX's Doppler bins into the virtual MIMO array of every (range, velocity) cell |
+| `org.rls.BeamformFFT` | `vxExtRlsBeamformFFT` | Beamforming FFT across the virtual array: azimuth, or azimuth + elevation |
+| `org.rls.DDMABeamform` | `vxExtRlsDDMABeamform` | Fused `DDMAMap` + `BeamformFFT`, with no intermediate virtual array cube. Bit-exact with the two-node chain |
+
+Kernel enums are fixed in the AMD vendor ID space
+(`VX_KERNEL_RLS_* = VX_KERNEL_BASE(VX_ID_AMD, VX_LIBRARY_RLS) + n`), so kernels can be looked
+up by enum or by name. For the full API see [include/vx_ext_rls.h](include/vx_ext_rls.h).
+
+## Data layout
+
+All cubes are `VX_TYPE_INT16` tensors of complex samples with I/Q interleaved. OpenVX tensor dims
+are listed innermost first, so a cube indexed `[range][bin][rx]` has dims `{2, RX, N, R}`.
+
+| Cube | Index order | OpenVX dims |
+|------|-------------|-------------|
+| Raw (ADC after range FFT) | `[chirp N][rx RX][range R]` | `{2, R, RX, N}` |
+| Doppler | `[range R][bin N][rx RX]` | `{2, RX, N, R}` |
+| Virtual array | `[range R][velocity NV][row E][col C]` | `{2*C, E, NV, R}` |
+| Beam | `[range R][velocity NV][azimuth C][elevation E]` | `{2*E, C, NV, R}` |
+
+Where `N` is the number of chirps, `RX`/`TX` the receive/transmit channels, `R` the range bins,
+`E x C` the virtual array (rows x columns), and `NV = N / TX` the unambiguous velocity bins.
+
+## Parameters
+
+| Parameter | Kernels | Type | Description |
+|-----------|---------|------|-------------|
+| `window` | DopplerFFT | optional `VX_TYPE_FLOAT32` tensor `{N}` | Per-chirp weights (Hann, Hamming, ...). Omitted means a rectangular window |
+| `hypothesis` | DDMAMap, DDMABeamform | `VX_TYPE_INT32` scalar | Velocity-ambiguity hypothesis `h`. TX `tx` is read at Doppler bin `(v + NV*h + NV*tx) mod N`, with `v = -NV/2 .. NV/2-1`. Supplied by the application; it can change every frame |
+| `num_tx` | DDMAMap, DDMABeamform | `VX_TYPE_INT32` scalar | Number of TX channels |
+| `array_rows` | DDMAMap, DDMABeamform | `VX_TYPE_INT32` scalar | Virtual array rows `E`; columns are `C = TX*RX/E` |
+| `map` | DDMAMap, DDMABeamform | optional `VX_TYPE_INT32` tensor `{2, RX, TX}` | `(row, col)` of every TX/RX pair in the virtual array; must be a bijection. Omitted means TX tiles of RX columns laid out row-major: `row = tx/(C/RX)`, `col = RX*(tx%(C/RX)) + rx` |
+| `mode` | BeamformFFT, DDMABeamform | `VX_TYPE_INT32` scalar | `VX_RLS_BEAMFORM_AZIMUTH`: FFT-C per row, scaled 1/C. `VX_RLS_BEAMFORM_AZIMUTH_ELEVATION`: plus FFT-E across rows, scaled 1/(C*E) |
+
+Sizes are taken from the tensor dims and checked by the kernel validators:
+
+* `N`, `TX`, `E` and `C` are powers of two
+* `2 <= N <= 4096`, `NV = N/TX >= 2`
+* `E <= 16`, `C >= 2`, `E*C <= 1024`
+* `TX*RX == E*C`
+* with the default map, `C` is a multiple of `RX`
+
+## Numerics
+
+Internal arithmetic is float32 with radix-2 FFTs. Every output is rounded to nearest-even and
+saturated to int16. The Doppler FFT is scaled by 1/N. The CPU and HIP implementations agree to
+within 1 LSB.
+
+The kernels have been validated against independent reference golden data for a 16 TX x 16 RX
+radar (1024 chirps, 512 range bins, 4 x 64 array) over five velocity hypotheses:
+
+* beamforming in both modes is bit-exact
+* the Doppler FFT is bit-exact except for isolated values that differ by 1 LSB
+
+## Execution targets
+
+The target follows the OpenVX context affinity, in the same way as `vx_rpp`:
+
+* **CPU** (default). Kernels read host buffers and run multithreaded. The thread count is set by
+  `VX_NODE_ATTRIBUTE_AMD_CPU_NUM_THREADS`; the default is all hardware threads.
+* **GPU** (HIP builds). Set `VX_CONTEXT_ATTRIBUTE_AMD_AFFINITY` to `AGO_TARGET_AFFINITY_GPU`
+  before loading the module (RunVX: `-affinity:GPU`). The kernels then:
+  * work directly on device buffers (`VX_TENSOR_BUFFER_HIP`)
+  * launch on the graph's HIP stream
+  * keep intermediate cubes, including virtual tensors, in device memory
+
+  Applications can supply device-resident input with `vxCreateTensorFromHandle(...,
+  VX_MEMORY_TYPE_HIP)` and `vxSwapTensorHandle`.
+
+## Example
+
+```c
+#include <VX/vx.h>
+#include <vx_ext_rls.h>
+
+// 16 TX x 16 RX, 1024 chirps, 512 range bins, 4 x 64 virtual array -> NV = 64 velocity bins
+vx_context context = vxCreateContext();
+vxLoadKernels(context, "vx_rls");
+vx_graph graph = vxCreateGraph(context);
+
+vx_size raw_dims[4] = {2, 512, 16, 1024}, dop_dims[4] = {2, 16, 1024, 512};
+vx_size beam_dims[4] = {8, 64, 64, 512};
+vx_tensor raw = vxCreateTensor(context, 4, raw_dims, VX_TYPE_INT16, 0);
+vx_tensor doppler = vxCreateVirtualTensor(graph, 4, dop_dims, VX_TYPE_INT16, 0);
+vx_tensor beams = vxCreateTensor(context, 4, beam_dims, VX_TYPE_INT16, 0);
+
+vx_int32 h = 0, num_tx = 16, rows = 4, mode = VX_RLS_BEAMFORM_AZIMUTH_ELEVATION;
+vx_scalar s_h = vxCreateScalar(context, VX_TYPE_INT32, &h);
+vx_scalar s_tx = vxCreateScalar(context, VX_TYPE_INT32, &num_tx);
+vx_scalar s_rows = vxCreateScalar(context, VX_TYPE_INT32, &rows);
+vx_scalar s_mode = vxCreateScalar(context, VX_TYPE_INT32, &mode);
+
+vxExtRlsDopplerFFT(graph, raw, doppler, NULL);
+vxExtRlsDDMABeamform(graph, doppler, beams, s_h, s_tx, s_rows, s_mode, NULL);
+vxVerifyGraph(graph);
+// per frame: write raw (vxCopyTensorPatch or vxSwapTensorHandle), update s_h, vxProcessGraph(graph)
+```
+
+The same graph in GDF, with the separate `DDMAMap` and `BeamformFFT` stages, is in
+[tests/vx_rls_tests/gdf/test_vx_rls.gdf](../../tests/vx_rls_tests/gdf/test_vx_rls.gdf):
+
+```shell
+runvx -dump-profile file tests/vx_rls_tests/gdf/test_vx_rls.gdf
+runvx -affinity:GPU -dump-profile file tests/vx_rls_tests/gdf/test_vx_rls.gdf
+```
+
+## Prerequisites
+
+* AMD OpenVX&trade; library (`libopenvx.so`), built as part of MIVisionX
+* HIP from the ROCm Core SDK, for the GPU path
+* CMake `3.10` or later
+
+## Build and test
+
+`amd_rls` is built as part of the top-level MIVisionX CMake build. The HIP kernels are compiled
+for `GPU_TARGETS` when the backend is `HIP`; otherwise only the CPU path is built.
+`-DRLS_BUILD_TESTS=ON` adds three test programs:
+
+| Program | What it checks |
+|---------|----------------|
+| `rls_compute_test` | CPU kernels against a double-precision DFT model over several array configurations; chain == fused == multithreaded; shape and map validation |
+| `rls_test_vx [cpu\|gpu]` | Loads the module through OpenVX and runs a graph with virtual intermediates (chain and fused, window, custom map, negative hypothesis). Also checks validator rejections and load / unload / reload |
+| `rls_bench` | Per-kernel latency on the CPU or HIP with device-resident buffers. HIP results are compared with the CPU |
+
+```shell
+cmake .. -DBACKEND=HIP -DRLS_BUILD_TESTS=ON
+make -j$(nproc)
+./bin/rls_compute_test
+LD_LIBRARY_PATH=$PWD/lib ./bin/rls_test_vx gpu
+./bin/rls_bench fused hip 1 100     # <doppler|map|beamform|fused> <cpu|hip> [mode] [frames] [workers] [N RX TX R E]
+```
+
+The GDF tests in [tests/vx_rls_tests](../../tests/vx_rls_tests/README.md) run under CTest as
+`vx_rls_test` and `vx_rls_azimuth_test`.
+
+## Roadmap
+
+* Lidar processing kernels
+* Additional radar stages: range FFT, CFAR detection, and angle and velocity estimation
+
+OpenVX and the OpenVX logo are trademarks of the Khronos Group Inc.

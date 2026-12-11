@@ -303,6 +303,7 @@ jobs:
           # llvm-cov. Validated: coverage report is identical post-strip.
           strip --strip-debug install/lib/libopenvx.so* install/lib/libvxu.so* 2>/dev/null || true
           strip --strip-debug install/lib/libvx_rpp.so* 2>/dev/null || true
+          strip --strip-debug install/lib/libvx_rls.so* 2>/dev/null || true
           strip --strip-debug install/bin/runvx 2>/dev/null || true
           strip --strip-debug OpenVX-cts/build/bin/vx_test_conformance 2>/dev/null || true
           strip --strip-debug OpenVX-cts/build/lib/*.so* 2>/dev/null || true

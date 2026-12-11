@@ -16,9 +16,10 @@ AMD OpenVX can be found in the `MIVisionX GitHub repository <https://github.com/
 
 The AMD OpenVX core engine supports the ``CPU``, ``HIP``, and ``OpenCL`` backends.
 
-MIVisionX ships one `OpenVX extension module <https://github.com/ROCm/MIVisionX/tree/develop/amd_openvx_extensions>`_:
+MIVisionX ships two `OpenVX extension modules <https://github.com/ROCm/MIVisionX/tree/develop/amd_openvx_extensions>`_:
 
 * `amd_rpp <https://github.com/ROCm/MIVisionX/tree/develop/amd_openvx_extensions/amd_rpp>`_: Exposes `ROCm Performance Primitives (RPP) <https://rocm.docs.amd.com/projects/rpp/en/latest/index.html>`_ image and tensor augmentation functions as OpenVX kernels. Supports the ``CPU`` and ``HIP`` backends only.
+* `amd_rls <https://github.com/ROCm/MIVisionX/tree/develop/amd_openvx_extensions/amd_rls>`_: AMD Radar & Lidar Sensing. Radar Doppler FFT, DDMA mapping, and beamforming FFT kernels that run in OpenVX graphs alongside vision nodes. Supports the ``CPU`` and ``HIP`` backends only.
 
 
 
