@@ -22,7 +22,8 @@ THE SOFTWARE.
 
 // CPU compute self-test: checks the vx_rls CPU kernels against an independent double-precision
 // DFT model (sampled cells) over several array configurations, and checks that
-//   DDMAMap + BeamformFFT == DDMABeamform (bit-exact), threaded == sequential (bit-exact).
+//   DDMAMap + BeamformFFT == DDMABeamform (bit-exact), threaded == sequential (bit-exact),
+// and that every SIMD variant the CPU supports is bit-identical to the scalar reference.
 #include <algorithm>
 #include <complex>
 #include <cstdio>
@@ -145,6 +146,48 @@ static bool run(const Preset& p, std::mt19937& rng) {
     return ok;
 }
 
+// Every kernel under every supported instruction set must match the scalar reference exactly.
+static bool isa_check(const Preset& p, std::mt19937& rng) {
+    const Shape& s = p.s;
+    std::uniform_int_distribution<int> d(-3000, 3000);
+    Cube X(s.cube_complex() * 2);
+    for (auto& v : X) v = (int16_t)d(rng);
+    std::vector<float> win(s.chirps);
+    for (int c = 0; c < s.chirps; ++c) win[c] = (float)(0.54 - 0.46 * std::cos(2 * M_PI * c / s.chirps));
+    std::vector<int16_t> lut;
+    build_gather_lut(s, nullptr, lut);
+    auto run_all = [&](std::vector<Cube>& o) {
+        const size_t arr = s.array_complex() * 2;
+        o.assign(7, Cube());
+        o[0].resize(X.size()); o[1].resize(X.size());
+        doppler_fft_cpu(X.data(), o[0].data(), s.chirps, s.rx, s.ranges, nullptr, 0);
+        doppler_fft_cpu(X.data(), o[1].data(), s.chirps, s.rx, s.ranges, win.data(), 0);
+        Cube V(arr);
+        ddma_map_cpu(o[0].data(), V.data(), s, lut.data(), p.h, 0);
+        for (int mode = 0; mode < 2; ++mode) {
+            o[2 + mode].resize(arr); o[4 + mode].resize(arr);
+            beamform_fft_cpu(V.data(), o[2 + mode].data(), s, mode, 0);
+            ddma_beamform_cpu(o[0].data(), o[4 + mode].data(), s, lut.data(), p.h, mode, 3);
+        }
+    };
+    const CpuIsa saved = cpu_isa();
+    std::vector<Cube> ref, got;
+    set_cpu_isa(CPU_ISA_SCALAR);
+    run_all(ref);
+    bool ok = true;
+    printf("  %-28s", p.name);
+    for (int i = CPU_ISA_BASELINE; i <= CPU_ISA_AVX512; ++i) {
+        if (!set_cpu_isa((CpuIsa)i)) continue;
+        run_all(got);
+        const bool same = got == ref;
+        printf(" %s %s", cpu_isa_name((CpuIsa)i), same ? "==" : "!=");
+        ok &= same;
+    }
+    printf(" scalar  %s\n", ok ? "OK" : "FAILED");
+    set_cpu_isa(saved);
+    return ok;
+}
+
 int main() {
     std::mt19937 rng(1);
     const Preset presets[] = {
@@ -153,9 +196,13 @@ int main() {
         {"small, custom map, window", {256, 8, 4, 64, 2, 16}, 2, true, true},
         {"N=4096, single row", {4096, 4, 8, 16, 1, 32}, 0, false, true},
         {"16-row elevation", {64, 4, 16, 8, 16, 4}, 5, false, false},
+        {"37 range bins (partial blocks)", {128, 4, 4, 37, 2, 8}, -2, false, true},
     };
     bool ok = true;
+    printf("CPU instruction set: %s\n", cpu_isa_name(cpu_isa()));
     for (const Preset& p : presets) ok &= run(p, rng);
+    printf("SIMD variants vs scalar reference (bit-exact):\n");
+    for (const Preset& p : presets) ok &= isa_check(p, rng);
 
     // Shape / map validation.
     std::vector<int16_t> lut;

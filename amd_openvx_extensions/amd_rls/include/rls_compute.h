@@ -75,7 +75,16 @@ inline int16_t round_sat_i16(float x) {
     return (int16_t)r;
 }
 
-// ---- CPU (reference and host target). num_threads <= 0: hardware concurrency. ----
+// ---- CPU instruction set ----
+// The CPU kernels run W transforms side by side in SIMD lanes. The widest variant the CPU
+// supports is selected at first use; RLS_CPU_ISA=scalar|baseline|avx2|avx512 overrides it.
+// All variants, including the scalar reference, give bit-identical results.
+enum CpuIsa : int { CPU_ISA_SCALAR = 0, CPU_ISA_BASELINE = 1, CPU_ISA_AVX2 = 2, CPU_ISA_AVX512 = 3 };
+CpuIsa cpu_isa();
+bool set_cpu_isa(CpuIsa isa);  // false if this CPU or build does not support it
+const char* cpu_isa_name(CpuIsa isa);
+
+// ---- CPU (host target). num_threads <= 0: hardware concurrency. ----
 void doppler_fft_cpu(const int16_t* in, int16_t* out, int chirps, int rx, int ranges, const float* window,
                      int num_threads);
 void ddma_map_cpu(const int16_t* in, int16_t* out, const Shape& s, const int16_t* lut, int h, int num_threads);

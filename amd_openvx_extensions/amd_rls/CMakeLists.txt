@@ -38,9 +38,22 @@ include_directories(../../amd_openvx/openvx/include/ include)
 find_package(Threads REQUIRED)
 
 # Compute back ends: CPU always; HIP when MIVisionX is built with the HIP backend.
-add_library(rls_compute STATIC source/cpu/rls_cpu.cpp)
+# The CPU kernels are built once per instruction set and selected at run time (rls_cpu.cpp).
+add_library(rls_compute STATIC source/cpu/rls_cpu.cpp source/cpu/rls_cpu_baseline.cpp)
 set_target_properties(rls_compute PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(rls_compute PUBLIC Threads::Threads)
+target_include_directories(rls_compute PRIVATE source/cpu)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    # Keep a*b+c as separate multiply and add: results stay bit-identical across variants.
+    target_compile_options(rls_compute PRIVATE -ffp-contract=off)
+    if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64|amd64")
+        target_sources(rls_compute PRIVATE source/cpu/rls_cpu_avx2.cpp source/cpu/rls_cpu_avx512.cpp)
+        set_source_files_properties(source/cpu/rls_cpu_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2")
+        set_source_files_properties(source/cpu/rls_cpu_avx512.cpp PROPERTIES COMPILE_OPTIONS
+            "-mavx512f;-mavx512bw;-mavx512dq;-mavx512vl;-mprefer-vector-width=512")
+        target_compile_definitions(rls_compute PRIVATE RLS_HAVE_AVX2=1 RLS_HAVE_AVX512=1)
+    endif()
+endif()
 
 set(RLS_ENABLE_HIP 0)
 if(GPU_SUPPORT AND "${BACKEND}" STREQUAL "HIP")

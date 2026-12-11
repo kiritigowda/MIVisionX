@@ -20,13 +20,21 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 */
 
-// CPU implementation of the vx_rls kernels (reference and host target), float32 internally.
+// CPU implementation of the vx_rls kernels, float32 internally: shared tables, thread pool,
+// instruction-set dispatch, and the scalar reference. The vectorized kernels are in
+// rls_cpu_simd.inc (one build per instruction set); they are bit-identical to the reference.
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 
 #include "rls_compute.h"
+#include "rls_cpu_internal.h"
 
 namespace rls {
 namespace {
@@ -80,19 +88,7 @@ void fft(cf* x, int n, bool exact_quarter = false) {
 
 template <class F>
 void parallel_for(int nthreads, int total, F f) {
-    if (nthreads <= 0) nthreads = (int)std::max(1u, std::thread::hardware_concurrency());
-    nthreads = std::min(nthreads, total);
-    if (nthreads <= 1) {
-        for (int i = 0; i < total; ++i) f(i);
-        return;
-    }
-    std::atomic<int> next(0);
-    std::vector<std::thread> pool;
-    for (int t = 0; t < nthreads; ++t)
-        pool.emplace_back([&] {
-            for (int i; (i = next.fetch_add(1)) < total;) f(i);
-        });
-    for (auto& th : pool) th.join();
+    cpu::parallel_run(nthreads, total, [](void* ctx, int i) { (*(F*)ctx)(i); }, &f);
 }
 
 inline void store(int16_t* p, cf v, float scale) {
@@ -168,18 +164,17 @@ const char* build_gather_lut(const Shape& s, const int32_t* map, std::vector<int
     return nullptr;
 }
 
-void doppler_fft_cpu(const int16_t* in, int16_t* out, int chirps, int rx, int ranges, const float* window,
+static void doppler_fft_scalar(const int16_t* in, int16_t* out, int chirps, int rx, int ranges, const float* window,
                      int num_threads) {
     const float scale = 1.0f / (float)chirps;
     parallel_for(num_threads, rx * ranges, [&](int item) {
-        thread_local std::vector<cf> s;
-        s.resize(chirps);
+        cf* s = (cf*)cpu::scratch(0, sizeof(cf) * chirps);
         const int x = item / ranges, r = item % ranges;  // all ranges of RX0, then RX1, ...
         for (int c = 0; c < chirps; ++c) {
             const int16_t* p = in + (((size_t)c * rx + x) * ranges + r) * 2;
             s[c] = window ? cf{p[0] * window[c], p[1] * window[c]} : cf{(float)p[0], (float)p[1]};
         }
-        fft(s.data(), chirps);
+        fft(s, chirps);
         for (int b = 0; b < chirps; ++b) store(out + (((size_t)r * chirps + b) * rx + x) * 2, s[b], scale);
     });
 }
@@ -198,26 +193,291 @@ void ddma_map_cpu(const int16_t* in, int16_t* out, const Shape& s, const int16_t
     });
 }
 
-void beamform_fft_cpu(const int16_t* in, int16_t* out, const Shape& s, int mode, int num_threads) {
+static void beamform_fft_scalar(const int16_t* in, int16_t* out, const Shape& s, int mode, int num_threads) {
     const int n = s.rows * s.cols;
     parallel_for(num_threads, s.ranges * s.vel(), [&](int cell) {
-        thread_local std::vector<cf> A;
-        A.resize(n);
+        cf* A = (cf*)cpu::scratch(0, sizeof(cf) * n);
         const int16_t* p = in + (size_t)cell * n * 2;
         for (int j = 0; j < n; ++j) A[j] = {(float)p[2 * j], (float)p[2 * j + 1]};
-        beamform_cell(A.data(), s, mode, out + (size_t)cell * n * 2);
+        beamform_cell(A, s, mode, out + (size_t)cell * n * 2);
     });
+}
+
+static void ddma_beamform_scalar(const int16_t* in, int16_t* out, const Shape& s, const int16_t* lut, int h, int mode,
+                       int num_threads) {
+    const int n = s.rows * s.cols;
+    parallel_for(num_threads, s.ranges * s.vel(), [&](int cell) {
+        cf* A = (cf*)cpu::scratch(0, sizeof(cf) * n);
+        gather_cell(in, s, lut, h, cell / s.vel(), cell % s.vel(), A);
+        beamform_cell(A, s, mode, out + (size_t)cell * n * 2);
+    });
+}
+
+// ------------------------------------------------------------------ shared tables and threads
+namespace cpu {
+
+namespace {
+struct Tables {
+    float re[kMaxFft / 2], im[kMaxFft / 2];
+    uint16_t rev[2 * kMaxFft];  // permutation for size n at offset n
+    Tables() {
+        for (int k = 0; k < kMaxFft / 2; ++k) {
+            const double a = -2.0 * M_PI * k / (double)kMaxFft;
+            re[k] = (float)std::cos(a);
+            im[k] = (float)std::sin(a);
+        }
+        for (int n = 1; n <= kMaxFft; n <<= 1) {
+            int bits = 0;
+            while ((1 << bits) < n) ++bits;
+            for (int i = 0; i < n; ++i) {
+                int r = 0;
+                for (int b = 0; b < bits; ++b) r |= ((i >> b) & 1) << (bits - 1 - b);
+                rev[n + i] = (uint16_t)r;
+            }
+        }
+    }
+};
+const Tables& tables() {
+    static const Tables t;
+    return t;
+}
+
+// Index of the calling thread in the pool: 0 for the caller of parallel_run, 1.. for workers.
+// Plain data, so it registers no thread-exit destructor (the module must stay unloadable).
+thread_local int t_worker = 0;
+
+// Persistent worker pool. One job runs at a time (concurrent callers are serialized); the
+// calling thread takes part, and each participant owns two scratch buffers.
+class Pool {
+public:
+    ~Pool() {
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            stop_ = true;
+        }
+        start_.notify_all();
+        for (auto& t : workers_) t.join();
+        for (auto& b : buffers_)
+            for (int s = 0; s < 2; ++s) ::operator delete(b.p[s], std::align_val_t(64));
+    }
+
+    void run(int threads, int total, void (*fn)(void*, int), void* ctx) {
+        std::lock_guard<std::mutex> job(job_);
+        threads = std::max(1, std::min(threads, total));
+        grow(threads);
+        if (threads == 1) {
+            for (int i = 0; i < total; ++i) fn(ctx, i);
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(m_);
+            fn_ = fn;
+            ctx_ = ctx;
+            total_ = total;
+            next_.store(0);
+            helpers_ = threads - 1;
+            pending_ = helpers_;
+            ++generation_;
+        }
+        start_.notify_all();
+        work();
+        std::unique_lock<std::mutex> lk(m_);
+        done_.wait(lk, [&] { return pending_ == 0; });
+    }
+
+    // Only called from inside a job, by its participants.
+    void* scratch(int slot, size_t bytes) {
+        Buffer& b = buffers_[t_worker];
+        if (b.size[slot] < bytes) {
+            ::operator delete(b.p[slot], std::align_val_t(64));
+            b.p[slot] = ::operator new(bytes, std::align_val_t(64));
+            b.size[slot] = bytes;
+        }
+        return b.p[slot];
+    }
+
+private:
+    struct Buffer {
+        void* p[2] = {nullptr, nullptr};
+        size_t size[2] = {0, 0};
+    };
+
+    // Called with job_ held: make sure `threads` participants (caller + workers) exist.
+    void grow(int threads) {
+        if (buffers_.size() < (size_t)threads) buffers_.resize(threads);
+        while ((int)workers_.size() < threads - 1) {
+            const int id = (int)workers_.size() + 1;
+            workers_.emplace_back([this, id] { loop(id); });
+        }
+    }
+
+    void work() {
+        for (int i; (i = next_.fetch_add(1)) < total_;) fn_(ctx_, i);
+    }
+
+    void loop(int id) {
+        t_worker = id;
+        unsigned long long seen = 0;
+        std::unique_lock<std::mutex> lk(m_);
+        for (;;) {
+            start_.wait(lk, [&] { return stop_ || generation_ != seen; });
+            if (stop_) return;
+            seen = generation_;
+            if (id > helpers_) continue;
+            lk.unlock();
+            work();
+            lk.lock();
+            if (--pending_ == 0) done_.notify_one();
+        }
+    }
+
+    std::mutex job_, m_;
+    std::condition_variable start_, done_;
+    std::vector<std::thread> workers_;
+    std::vector<Buffer> buffers_ = std::vector<Buffer>(1);
+    void (*fn_)(void*, int) = nullptr;
+    void* ctx_ = nullptr;
+    int total_ = 0, helpers_ = 0, pending_ = 0;
+    std::atomic<int> next_{0};
+    unsigned long long generation_ = 0;
+    bool stop_ = false;
+};
+
+Pool& pool() {
+    static Pool p;
+    return p;
+}
+}  // namespace
+
+const float* twiddle_re() { return tables().re; }
+const float* twiddle_im() { return tables().im; }
+const uint16_t* bit_reverse_table(int n) { return tables().rev + n; }
+
+int resolve_threads(int num_threads) {
+    return num_threads > 0 ? num_threads : (int)std::max(1u, std::thread::hardware_concurrency());
+}
+
+void parallel_run(int num_threads, int total, void (*fn)(void* ctx, int i), void* ctx) {
+    if (total > 0) pool().run(resolve_threads(num_threads), total, fn, ctx);
+}
+
+void* scratch(int slot, size_t bytes) { return pool().scratch(slot, bytes); }
+
+namespace {
+struct Shared {
+    std::mutex m;
+    void* p = nullptr;
+    size_t size = 0;
+    ~Shared() { ::operator delete(p, std::align_val_t(64)); }
+};
+Shared& shared() {
+    static Shared s;
+    return s;
+}
+}  // namespace
+
+void* shared_acquire(size_t bytes) {
+    Shared& s = shared();
+    s.m.lock();
+    if (s.size < bytes) {
+        ::operator delete(s.p, std::align_val_t(64));
+        s.p = ::operator new(bytes, std::align_val_t(64));
+        s.size = bytes;
+    }
+    return s.p;
+}
+
+void shared_release() { shared().m.unlock(); }
+
+}  // namespace cpu
+
+// ------------------------------------------------------------------ instruction-set dispatch
+namespace {
+
+bool isa_supported(CpuIsa isa) {
+    switch (isa) {
+        case CPU_ISA_SCALAR:
+        case CPU_ISA_BASELINE:
+            return true;
+#if RLS_HAVE_AVX2
+        case CPU_ISA_AVX2:
+            return __builtin_cpu_supports("avx2");
+#endif
+#if RLS_HAVE_AVX512
+        case CPU_ISA_AVX512:
+            return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                   __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl");
+#endif
+        default:
+            return false;
+    }
+}
+
+std::atomic<int> g_isa{-1};
+
+const cpu::Kernels* kernels(CpuIsa isa) {
+    switch (isa) {
+#if RLS_HAVE_AVX512
+        case CPU_ISA_AVX512:
+            return &cpu::kKernelsAvx512;
+#endif
+#if RLS_HAVE_AVX2
+        case CPU_ISA_AVX2:
+            return &cpu::kKernelsAvx2;
+#endif
+        case CPU_ISA_BASELINE:
+            return &cpu::kKernelsBaseline;
+        default:
+            return nullptr;  // scalar reference
+    }
+}
+
+}  // namespace
+
+const char* cpu_isa_name(CpuIsa isa) {
+    static const char* const names[] = {"scalar", "baseline", "avx2", "avx512"};
+    return isa >= CPU_ISA_SCALAR && isa <= CPU_ISA_AVX512 ? names[isa] : "unknown";
+}
+
+CpuIsa cpu_isa() {
+    int isa = g_isa.load();
+    if (isa < 0) {
+        isa = CPU_ISA_BASELINE;
+        for (int i = CPU_ISA_AVX512; i > CPU_ISA_BASELINE; --i)
+            if (isa_supported((CpuIsa)i)) {
+                isa = i;
+                break;
+            }
+        // RLS_CPU_ISA=scalar|baseline|avx2|avx512 selects another supported path.
+        if (const char* env = std::getenv("RLS_CPU_ISA"))
+            for (int i = CPU_ISA_SCALAR; i <= CPU_ISA_AVX512; ++i)
+                if (!std::strcmp(env, cpu_isa_name((CpuIsa)i)) && isa_supported((CpuIsa)i)) isa = i;
+        g_isa.store(isa);
+    }
+    return (CpuIsa)isa;
+}
+
+bool set_cpu_isa(CpuIsa isa) {
+    if (!isa_supported(isa)) return false;
+    g_isa.store(isa);
+    return true;
+}
+
+void doppler_fft_cpu(const int16_t* in, int16_t* out, int chirps, int rx, int ranges, const float* window,
+                     int num_threads) {
+    if (const cpu::Kernels* k = kernels(cpu_isa())) k->doppler(in, out, chirps, rx, ranges, window, num_threads);
+    else doppler_fft_scalar(in, out, chirps, rx, ranges, window, num_threads);
+}
+
+void beamform_fft_cpu(const int16_t* in, int16_t* out, const Shape& s, int mode, int num_threads) {
+    if (const cpu::Kernels* k = kernels(cpu_isa())) k->beamform(in, out, s, nullptr, 0, mode, num_threads);
+    else beamform_fft_scalar(in, out, s, mode, num_threads);
 }
 
 void ddma_beamform_cpu(const int16_t* in, int16_t* out, const Shape& s, const int16_t* lut, int h, int mode,
                        int num_threads) {
-    const int n = s.rows * s.cols;
-    parallel_for(num_threads, s.ranges * s.vel(), [&](int cell) {
-        thread_local std::vector<cf> A;
-        A.resize(n);
-        gather_cell(in, s, lut, h, cell / s.vel(), cell % s.vel(), A.data());
-        beamform_cell(A.data(), s, mode, out + (size_t)cell * n * 2);
-    });
+    if (const cpu::Kernels* k = kernels(cpu_isa())) k->beamform(in, out, s, lut, h, mode, num_threads);
+    else ddma_beamform_scalar(in, out, s, lut, h, mode, num_threads);
 }
 
 }  // namespace rls

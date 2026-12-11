@@ -111,8 +111,8 @@ int main(int argc, char** argv) {
     const double median = n % 2 ? ms[n / 2] : 0.5 * (ms[n / 2 - 1] + ms[n / 2]);
     const double p95 = ms[std::min(n - 1, (size_t)std::ceil(0.95 * n) - 1)];
     printf("%s (mode %d) on %s, N=%d RX=%d TX=%d R=%d E=%d C=%d, %zu frames: median %.3f ms, P95 %.3f ms, max %.3f ms\n",
-           op.c_str(), mode, hip ? "HIP" : "CPU", s.chirps, s.rx, s.tx, s.ranges, s.rows, s.cols, n, median, p95,
-           ms.back());
+           op.c_str(), mode, hip ? "HIP" : (std::string("CPU/") + cpu_isa_name(cpu_isa())).c_str(), s.chirps, s.rx,
+           s.tx, s.ranges, s.rows, s.cols, n, median, p95, ms.back());
 #if ENABLE_HIP
     if (hip) {
         if (hipMemcpy(out.data(), d_out, out_n * 2, hipMemcpyDeviceToHost)) return 1;

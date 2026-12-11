@@ -7,7 +7,7 @@ The full documentation for MIVisionX is available at [https://rocm.docs.amd.com/
 ## Unreleased
 
 ### Added
-* `amd_rls` OpenVX extension (`libvx_rls`, AMD Radar & Lidar Sensing): radar kernels `org.rls.DopplerFFT`, `org.rls.DDMAMap`, `org.rls.BeamformFFT` and the fused `org.rls.DDMABeamform` (azimuth or azimuth + elevation). Sizes are parameterized (powers of two). CPU and HIP backends; on GPU affinity the cubes stay in device memory between nodes. Includes GDF tests in `tests/vx_rls_tests`
+* `amd_rls` OpenVX extension (`libvx_rls`, AMD Radar & Lidar Sensing): radar kernels `org.rls.DopplerFFT`, `org.rls.DDMAMap`, `org.rls.BeamformFFT` and the fused `org.rls.DDMABeamform` (azimuth or azimuth + elevation). Sizes are parameterized (powers of two). CPU and HIP backends; on GPU affinity the cubes stay in device memory between nodes. CPU kernels use AVX-512, AVX2 or SSE2 (selected at run time, bit-identical to the scalar reference) on a persistent thread pool. Includes GDF tests in `tests/vx_rls_tests`
 * OpenVX 1.3.2 full Vision Conformance Feature Set — `vxQueryImage` now supports `VX_IMAGE_IS_UNIFORM` and `VX_IMAGE_UNIFORM_VALUE`; `vxMinMaxLoc` count scalars changed to `VX_TYPE_SIZE` per spec
 * HIP GPU architecture support for gfx115x (Radeon RX 9000 / gfx1150, gfx1151, gfx1152, gfx1153)
 * `MIVISIONX_HIP_CU_COUNT` environment variable to limit the number of compute units used by HIP kernels at runtime

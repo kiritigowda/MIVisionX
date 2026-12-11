@@ -92,8 +92,12 @@ radar (1024 chirps, 512 range bins, 4 x 64 array) over five velocity hypotheses:
 
 The target follows the OpenVX context affinity, in the same way as `vx_rpp`:
 
-* **CPU** (default). Kernels read host buffers and run multithreaded. The thread count is set by
-  `VX_NODE_ATTRIBUTE_AMD_CPU_NUM_THREADS`; the default is all hardware threads.
+* **CPU** (default). Kernels read host buffers and run multithreaded on a persistent thread
+  pool. The thread count is set by `VX_NODE_ATTRIBUTE_AMD_CPU_NUM_THREADS`; the default is all
+  hardware threads. The FFTs run several transforms side by side in SIMD lanes, using the widest
+  instruction set the CPU supports (AVX-512, AVX2, or the baseline SSE2 build), selected at run
+  time. `RLS_CPU_ISA=scalar|baseline|avx2|avx512` selects another path. Every path gives
+  bit-identical results.
 * **GPU** (HIP builds). Set `VX_CONTEXT_ATTRIBUTE_AMD_AFFINITY` to `AGO_TARGET_AFFINITY_GPU`
   before loading the module (RunVX: `-affinity:GPU`). The kernels then:
   * work directly on device buffers (`VX_TENSOR_BUFFER_HIP`)
