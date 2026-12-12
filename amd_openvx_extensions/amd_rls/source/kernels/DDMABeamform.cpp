@@ -32,6 +32,7 @@ struct DDMABeamformLocalData {
     NodeExec exec;
     Shape shape;
     GatherTable table;
+    IoTypes io;
 };
 
 bool read_mode(vx_reference ref, vx_int32& mode) {
@@ -47,12 +48,13 @@ vx_status VX_CALLBACK validateDDMABeamform(vx_node node, const vx_reference p[],
     vx_status st = ddma_shape(node, p[0], p[3], p[4], p[6], s);
     if (st != VX_SUCCESS) return st;
     const vx_size out[4] = {2 * (vx_size)s.rows, (vx_size)s.cols, (vx_size)s.vel(), (vx_size)s.ranges};
-    return set_tensor_meta(meta[1], VX_TYPE_INT16, 4, out);
+    return set_tensor_meta(meta[1], output_sample_type(p[1]), 4, out);
 }
 
 vx_status VX_CALLBACK initializeDDMABeamform(vx_node node, const vx_reference p[], vx_uint32) {
     auto* data = new DDMABeamformLocalData{};
     vx_status s = ddma_shape(node, p[0], p[3], p[4], p[6], data->shape);
+    data->io = io_types(p[0], p[1]);
     if (s == VX_SUCCESS) s = query_node_exec(node, data->exec);
     if (s == VX_SUCCESS) s = vxSetNodeAttribute(node, VX_NODE_LOCAL_DATA_PTR, &data, sizeof(data));
     if (s != VX_SUCCESS) delete data;
@@ -69,12 +71,13 @@ vx_status VX_CALLBACK processDDMABeamform(vx_node node, const vx_reference p[], 
     const int16_t* lut = nullptr;
     s = data->table.update(p[6], data->shape, data->exec, lut);
     if (s != VX_SUCCESS) return s;
-    auto in = (const int16_t*)tensor_data(p[0], data->exec);
-    auto out = (int16_t*)tensor_data(p[1], data->exec);
+    const void* in = tensor_data(p[0], data->exec);
+    void* out = tensor_data(p[1], data->exec);
     if (!in || !out) return VX_ERROR_INVALID_REFERENCE;
     if (data->exec.gpu)
-        return hip_ddma_beamform(in, out, data->shape, lut, h, mode, 0, data->exec.stream) ? VX_FAILURE : VX_SUCCESS;
-    ddma_beamform_cpu(in, out, data->shape, lut, h, mode, data->exec.cpu_threads);
+        return hip_ddma_beamform(in, out, data->shape, lut, h, mode, 0, data->exec.stream, data->io) ? VX_FAILURE
+                                                                                                       : VX_SUCCESS;
+    ddma_beamform_cpu(in, out, data->shape, lut, h, mode, data->exec.cpu_threads, data->io);
     return VX_SUCCESS;
 }
 

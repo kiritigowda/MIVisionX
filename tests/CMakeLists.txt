@@ -117,6 +117,16 @@ if(VX_RLS_LIBRARY)
             -dump-profile file ${CMAKE_CURRENT_SOURCE_DIR}/vx_rls_tests/gdf/test_vx_rls_azimuth.gdf
             WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
 )
+  add_test(NAME vx_rls_fp16_test
+            COMMAND ${RUNVX_EXECUTABLE}
+            -dump-profile file ${CMAKE_CURRENT_SOURCE_DIR}/vx_rls_tests/gdf/test_vx_rls_fp16.gdf
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
+  add_test(NAME vx_rls_fp32_test
+            COMMAND ${RUNVX_EXECUTABLE}
+            -dump-profile file ${CMAKE_CURRENT_SOURCE_DIR}/vx_rls_tests/gdf/test_vx_rls_fp32.gdf
+            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+)
 endif(VX_RLS_LIBRARY)
 
 # 7 - runvx Tests

@@ -20,8 +20,13 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 */
 
-// vx_rls CPU kernels, avx2 variant: 8 lanes, compiled with -mavx2.
+// vx_rls CPU kernels, avx2 variant: 8 lanes, compiled with -mavx2 -mf16c.
 #define RLS_SIMD_W 8
 #define RLS_SIMD_TABLE kKernelsAvx2
 #define RLS_SIMD_NAME "avx2"
+#if defined(__F16C__) && defined(__FLT16_MAX__)  // compiler supports _Float16
+#define RLS_SIMD_F16C 1
+#else
+#define RLS_SIMD_F16C 0
+#endif
 #include "rls_cpu_simd.inc"

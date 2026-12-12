@@ -44,8 +44,19 @@ up by enum or by name. For the full API see [include/vx_ext_rls.h](include/vx_ex
 
 ## Data layout
 
-All cubes are `VX_TYPE_INT16` tensors of complex samples with I/Q interleaved. OpenVX tensor dims
-are listed innermost first, so a cube indexed `[range][bin][rx]` has dims `{2, RX, N, R}`.
+Cubes are tensors of complex samples with I/Q interleaved, of type `VX_TYPE_INT16`,
+`VX_TYPE_FLOAT16` (IEEE binary16), `VX_TYPE_INT32` or `VX_TYPE_FLOAT32`. Each node takes its input
+type from the input tensor and its output type from the output tensor, so any combination works.
+For example: a float32 Doppler cube from int16 ADC data, an fp16 chain with an int16 beam cube at
+the end, or float32 throughout. OpenVX tensor dims are listed innermost first, so a cube indexed
+`[range][bin][rx]` has dims `{2, RX, N, R}`.
+
+| Type | Bytes per value | Use |
+|------|-----------------|-----|
+| `INT16` | 2 | Fixed-point radar data, as from the ADC and DSP chains |
+| `FLOAT16` | 2 | Same size as int16; keeps fractions and a range up to +-65504 |
+| `INT32` | 4 | Integer data beyond the int16 range, without saturation |
+| `FLOAT32` | 4 | No quantization; host software, simulation and reference work |
 
 | Cube | Index order | OpenVX dims |
 |------|-------------|-------------|
@@ -78,15 +89,39 @@ Sizes are taken from the tensor dims and checked by the kernel validators:
 
 ## Numerics
 
-Internal arithmetic is float32 with radix-2 FFTs. Every output is rounded to nearest-even and
-saturated to int16. The Doppler FFT is scaled by 1/N. The CPU and HIP implementations agree to
-within 1 LSB.
+Internal arithmetic is float32 with radix-2 FFTs, whatever the data types. The Doppler FFT is
+scaled by 1/N. Outputs are converted as follows:
+
+* `INT16`: rounded to nearest-even and saturated to [-32768, 32767]
+* `FLOAT16`: saturated to +-65504 and rounded to nearest-even; there is no rounding to integers,
+  so fp16 cubes keep the fraction that int16 cubes drop
+* `INT32`: rounded to nearest-even and saturated to the int32 range
+* `FLOAT32`: the float32 result, unchanged
+
+So every output type is exactly the float32 result converted to that type, and the same values
+give the same result in any input type. int16 values above 2048 in magnitude and int32 values
+above 2^24 are not all representable in fp16 and float32 respectively, and are rounded to the
+nearest representable value. `DDMAMap` copies samples unchanged when the input and output types
+match.
+
+All CPU paths give bit-identical results for every type combination. The CPU and HIP
+implementations agree to within 1 LSB for integer output, within one fp16 rounding step for fp16
+output, and to within float32 rounding (about 1e-4 at the golden data's scale) for float32
+output.
 
 The kernels have been validated against independent reference golden data for a 16 TX x 16 RX
 radar (1024 chirps, 512 range bins, 4 x 64 array) over five velocity hypotheses:
 
-* beamforming in both modes is bit-exact
-* the Doppler FFT is bit-exact except for isolated values that differ by 1 LSB
+* int16: beamforming in both modes is bit-exact; the Doppler FFT is bit-exact except for
+  isolated values that differ by 1 LSB
+* int32: identical to int16 (no golden value comes near the int16 limits)
+* float32: every Doppler value rounds to the golden integer. The beams, computed from the
+  unrounded Doppler cube, are within 0.62 of the golden int16 value, which itself carries up to
+  0.5 of rounding
+* fp16 (fp16 input, Doppler cube and beams): every value is within 0.62 of the golden int16
+  value. At least 99.97% of the values round to the golden integer
+* in every configuration the beam peak is the golden peak, or a cell of equal golden magnitude
+  when the target lies between two bins
 
 ## Execution targets
 
@@ -96,7 +131,8 @@ The target follows the OpenVX context affinity, in the same way as `vx_rpp`:
   pool. The thread count is set by `VX_NODE_ATTRIBUTE_AMD_CPU_NUM_THREADS`; the default is all
   hardware threads. The FFTs run several transforms side by side in SIMD lanes, using the widest
   instruction set the CPU supports (AVX-512, AVX2, or the baseline SSE2 build), selected at run
-  time. `RLS_CPU_ISA=scalar|baseline|avx2|avx512` selects another path. Every path gives
+  time. The AVX-512 and AVX2 paths convert fp16 with the F16C instructions; the others convert in
+  software. `RLS_CPU_ISA=scalar|baseline|avx2|avx512` selects another path. Every path gives
   bit-identical results.
 * **GPU** (HIP builds). Set `VX_CONTEXT_ATTRIBUTE_AMD_AFFINITY` to `AGO_TARGET_AFFINITY_GPU`
   before loading the module (RunVX: `-affinity:GPU`). The kernels then:
@@ -158,8 +194,8 @@ for `GPU_TARGETS` when the backend is `HIP`; otherwise only the CPU path is buil
 
 | Program | What it checks |
 |---------|----------------|
-| `rls_compute_test` | CPU kernels against a double-precision DFT model over several array configurations; chain == fused == multithreaded; shape and map validation |
-| `rls_test_vx [cpu\|gpu]` | Loads the module through OpenVX and runs a graph with virtual intermediates (chain and fused, window, custom map, negative hypothesis). Also checks validator rejections and load / unload / reload |
+| `rls_compute_test` | CPU kernels against a double-precision DFT model over several array configurations; chain == fused == multithreaded; every SIMD path bit-identical to the scalar reference for all 16 int16 / fp16 / int32 / float32 type combinations; input and output type conversions; float32, int32 and fp16 accuracy; shape and map validation |
+| `rls_test_vx [cpu\|gpu]` | Loads the module through OpenVX and runs a graph with virtual intermediates (chain and fused, window, custom map, negative hypothesis), then with fp16 tensors and with float32 / int32 tensors. Also checks validator rejections and load / unload / reload |
 | `rls_bench` | Per-kernel latency on the CPU or HIP with device-resident buffers. HIP results are compared with the CPU |
 
 ```shell
@@ -168,10 +204,11 @@ make -j$(nproc)
 ./bin/rls_compute_test
 LD_LIBRARY_PATH=$PWD/lib ./bin/rls_test_vx gpu
 ./bin/rls_bench fused hip 1 100     # <doppler|map|beamform|fused> <cpu|hip> [mode] [frames] [workers] [N RX TX R E]
+./bin/rls_bench fused hip --io=f32:f32   # input:output types: i16, f16, i32 or f32 (default i16:i16)
 ```
 
 The GDF tests in [tests/vx_rls_tests](../../tests/vx_rls_tests/README.md) run under CTest as
-`vx_rls_test` and `vx_rls_azimuth_test`.
+`vx_rls_test`, `vx_rls_azimuth_test`, `vx_rls_fp16_test` and `vx_rls_fp32_test`.
 
 ## Roadmap
 

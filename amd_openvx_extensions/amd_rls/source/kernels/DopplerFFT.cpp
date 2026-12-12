@@ -29,11 +29,12 @@ namespace {
 struct DopplerLocalData {
     NodeExec exec;
     int chirps, rx, ranges;
+    IoTypes io;
 };
 
 vx_status VX_CALLBACK validateDopplerFFT(vx_node node, const vx_reference p[], vx_uint32 num, vx_meta_format meta[]) {
     TensorInfo in;
-    if (num != 3 || !query_tensor(p[0], in) || in.dtype != VX_TYPE_INT16 || in.nd != 4 || in.dims[0] != 2)
+    if (num != 3 || !query_tensor(p[0], in) || !is_sample_type(in.dtype) || in.nd != 4 || in.dims[0] != 2)
         return VX_ERROR_INVALID_FORMAT;
     const vx_size R = in.dims[1], RX = in.dims[2], N = in.dims[3];
     if (const char* err = check_doppler_shape((int)N, (int)RX, (int)R)) {
@@ -42,7 +43,7 @@ vx_status VX_CALLBACK validateDopplerFFT(vx_node node, const vx_reference p[], v
     }
     if (p[2] && !tensor_is(p[2], VX_TYPE_FLOAT32, 1, &N)) return VX_ERROR_INVALID_DIMENSION;
     const vx_size out[4] = {2, RX, N, R};
-    return set_tensor_meta(meta[1], VX_TYPE_INT16, 4, out);
+    return set_tensor_meta(meta[1], output_sample_type(p[1]), 4, out);
 }
 
 vx_status VX_CALLBACK initializeDopplerFFT(vx_node node, const vx_reference p[], vx_uint32) {
@@ -52,6 +53,7 @@ vx_status VX_CALLBACK initializeDopplerFFT(vx_node node, const vx_reference p[],
     data->ranges = (int)in.dims[1];
     data->rx = (int)in.dims[2];
     data->chirps = (int)in.dims[3];
+    data->io = io_types(p[0], p[1]);
     vx_status s = query_node_exec(node, data->exec);
     if (s == VX_SUCCESS) s = vxSetNodeAttribute(node, VX_NODE_LOCAL_DATA_PTR, &data, sizeof(data));
     if (s != VX_SUCCESS) delete data;
@@ -62,14 +64,15 @@ vx_status VX_CALLBACK processDopplerFFT(vx_node node, const vx_reference p[], vx
     DopplerLocalData* data = nullptr;
     vx_status s = vxQueryNode(node, VX_NODE_LOCAL_DATA_PTR, &data, sizeof(data));
     if (s != VX_SUCCESS || !data) return VX_FAILURE;
-    auto in = (const int16_t*)tensor_data(p[0], data->exec);
-    auto out = (int16_t*)tensor_data(p[1], data->exec);
+    const void* in = tensor_data(p[0], data->exec);
+    void* out = tensor_data(p[1], data->exec);
     auto window = (const float*)tensor_data(p[2], data->exec);
     if (!in || !out || (p[2] && !window)) return VX_ERROR_INVALID_REFERENCE;
     if (data->exec.gpu)
-        return hip_doppler_fft(in, out, data->chirps, data->rx, data->ranges, window, 0, data->exec.stream) ? VX_FAILURE
-                                                                                                          : VX_SUCCESS;
-    doppler_fft_cpu(in, out, data->chirps, data->rx, data->ranges, window, data->exec.cpu_threads);
+        return hip_doppler_fft(in, out, data->chirps, data->rx, data->ranges, window, 0, data->exec.stream, data->io)
+                   ? VX_FAILURE
+                   : VX_SUCCESS;
+    doppler_fft_cpu(in, out, data->chirps, data->rx, data->ranges, window, data->exec.cpu_threads, data->io);
     return VX_SUCCESS;
 }
 

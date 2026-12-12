@@ -22,14 +22,14 @@ THE SOFTWARE.
 
 // Internal compute API of vx_rls (CPU reference and HIP back end). Not installed.
 //
-// Data conventions: complex int16, I/Q interleaved, rightmost index contiguous.
+// Data conventions: complex int16 or fp16, I/Q interleaved, rightmost index contiguous.
 //   Raw cube      X[chirp N][rx RX][range R]
 //   Doppler cube  D[range R][bin N][rx RX]
 //   Virtual array V[range R][vel NV][row E][col C]      (DDMA map output)
 //   Beam cube     B[range R][vel NV][az C][elev E]      (beamforming output)
 // DDMA: NV = N / TX velocity bins, residual v = -NV/2 .. NV/2-1 stored at v + NV/2;
 // virtual element (e, c) of TX tx / RX rx reads D[r][(v + NV*h + NV*tx) mod N][rx].
-// Arithmetic is float32; outputs are rounded to nearest-even and saturated to int16.
+// Arithmetic is float32; see DataType for the output rounding.
 #pragma once
 #include <cmath>
 #include <cstddef>
@@ -75,6 +75,33 @@ inline int16_t round_sat_i16(float x) {
     return (int16_t)r;
 }
 
+// Round to nearest-even and saturate to int32. 2147483520 is the largest float below 2^31.
+inline int32_t round_sat_i32(float x) {
+    x = x < -2147483648.f ? -2147483648.f : x;
+    x = x > 2147483520.f ? 2147483520.f : x;
+    return (int32_t)std::nearbyint(x);
+}
+
+// ---- Element types ----
+// Cubes hold complex samples, I/Q interleaved, as pairs of int16, IEEE binary16 (fp16), int32 or
+// float32 values; input and output types are independent. Arithmetic is float32 in every case.
+//   int16 output: round to nearest-even, saturate to [-32768, 32767].
+//   fp16 output:  saturate to [-65504, 65504], round to nearest-even fp16 (no integer rounding).
+//   int32 output: round to nearest-even, saturate to the int32 range.
+//   float32 output: the float32 result, unchanged.
+// int32 input above 2^24 in magnitude is rounded to the nearest float32.
+enum DataType : int { DATA_INT16 = 0, DATA_FLOAT16 = 1, DATA_INT32 = 2, DATA_FLOAT32 = 3 };
+constexpr int kNumDataTypes = 4;
+// Bytes per value (a complex sample is two values).
+inline size_t data_type_size(DataType t) { return t == DATA_INT32 || t == DATA_FLOAT32 ? 4 : 2; }
+struct IoTypes {
+    DataType in = DATA_INT16;
+    DataType out = DATA_INT16;
+};
+// Exact IEEE binary16 <-> float32 conversion (round to nearest-even, no saturation).
+float half_to_float(uint16_t h);
+uint16_t float_to_half(float f);
+
 // ---- CPU instruction set ----
 // The CPU kernels run W transforms side by side in SIMD lanes. The widest variant the CPU
 // supports is selected at first use; RLS_CPU_ISA=scalar|baseline|avx2|avx512 overrides it.
@@ -85,20 +112,23 @@ bool set_cpu_isa(CpuIsa isa);  // false if this CPU or build does not support it
 const char* cpu_isa_name(CpuIsa isa);
 
 // ---- CPU (host target). num_threads <= 0: hardware concurrency. ----
-void doppler_fft_cpu(const int16_t* in, int16_t* out, int chirps, int rx, int ranges, const float* window,
-                     int num_threads);
-void ddma_map_cpu(const int16_t* in, int16_t* out, const Shape& s, const int16_t* lut, int h, int num_threads);
-void beamform_fft_cpu(const int16_t* in, int16_t* out, const Shape& s, int mode, int num_threads);
-void ddma_beamform_cpu(const int16_t* in, int16_t* out, const Shape& s, const int16_t* lut, int h, int mode,
-                       int num_threads);
+void doppler_fft_cpu(const void* in, void* out, int chirps, int rx, int ranges, const float* window,
+                     int num_threads, IoTypes io = {});
+void ddma_map_cpu(const void* in, void* out, const Shape& s, const int16_t* lut, int h, int num_threads,
+                  IoTypes io = {});
+void beamform_fft_cpu(const void* in, void* out, const Shape& s, int mode, int num_threads, IoTypes io = {});
+void ddma_beamform_cpu(const void* in, void* out, const Shape& s, const int16_t* lut, int h, int mode,
+                       int num_threads, IoTypes io = {});
 
 // ---- HIP (device pointers, asynchronous on `stream`). Return 0 on success. ----
 // num_blocks: workgroups launched; <= 0 selects automatically.
-int hip_doppler_fft(const int16_t* d_in, int16_t* d_out, int chirps, int rx, int ranges, const float* d_window,
-                    int num_blocks, void* stream);
-int hip_ddma_map(const int16_t* d_in, int16_t* d_out, const Shape& s, const int16_t* d_lut, int h, void* stream);
-int hip_beamform_fft(const int16_t* d_in, int16_t* d_out, const Shape& s, int mode, int num_blocks, void* stream);
-int hip_ddma_beamform(const int16_t* d_in, int16_t* d_out, const Shape& s, const int16_t* d_lut, int h, int mode,
-                      int num_blocks, void* stream);
+int hip_doppler_fft(const void* d_in, void* d_out, int chirps, int rx, int ranges, const float* d_window,
+                    int num_blocks, void* stream, IoTypes io = {});
+int hip_ddma_map(const void* d_in, void* d_out, const Shape& s, const int16_t* d_lut, int h, void* stream,
+                 IoTypes io = {});
+int hip_beamform_fft(const void* d_in, void* d_out, const Shape& s, int mode, int num_blocks, void* stream,
+                     IoTypes io = {});
+int hip_ddma_beamform(const void* d_in, void* d_out, const Shape& s, const int16_t* d_lut, int h, int mode,
+                      int num_blocks, void* stream, IoTypes io = {});
 
 }  // namespace rls

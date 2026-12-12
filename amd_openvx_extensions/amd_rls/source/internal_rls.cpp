@@ -61,11 +61,39 @@ vx_status set_tensor_meta(vx_meta_format meta, vx_enum dtype, vx_size nd, const 
     return s;
 }
 
+bool is_sample_type(vx_enum dtype) {
+    return dtype == VX_TYPE_INT16 || dtype == VX_TYPE_FLOAT16 || dtype == VX_TYPE_INT32 || dtype == VX_TYPE_FLOAT32;
+}
+
+vx_enum output_sample_type(vx_reference output) {
+    TensorInfo out;
+    return query_tensor(output, out) && is_sample_type(out.dtype) ? out.dtype : (vx_enum)VX_TYPE_INT16;
+}
+
+namespace {
+DataType data_type(vx_enum dtype) {
+    switch (dtype) {
+        case VX_TYPE_FLOAT16: return DATA_FLOAT16;
+        case VX_TYPE_INT32: return DATA_INT32;
+        case VX_TYPE_FLOAT32: return DATA_FLOAT32;
+        default: return DATA_INT16;
+    }
+}
+}  // namespace
+
+IoTypes io_types(vx_reference input, vx_reference output) {
+    TensorInfo in;
+    IoTypes io;
+    io.in = query_tensor(input, in) ? data_type(in.dtype) : DATA_INT16;
+    io.out = data_type(output_sample_type(output));
+    return io;
+}
+
 vx_status ddma_shape(vx_node node, vx_reference input, vx_reference num_tx, vx_reference array_rows,
                      vx_reference map, Shape& shape) {
     TensorInfo in;
     vx_int32 tx = 0, rows = 0;
-    if (!query_tensor(input, in) || in.dtype != VX_TYPE_INT16 || in.nd != 4 || in.dims[0] != 2)
+    if (!query_tensor(input, in) || !is_sample_type(in.dtype) || in.nd != 4 || in.dims[0] != 2)
         return VX_ERROR_INVALID_FORMAT;
     if (!read_i32(num_tx, tx) || !read_i32(array_rows, rows)) return VX_ERROR_INVALID_TYPE;
     shape.rx = (int)in.dims[1];

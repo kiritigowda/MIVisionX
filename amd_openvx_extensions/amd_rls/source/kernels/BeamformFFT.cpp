@@ -30,11 +30,12 @@ namespace {
 struct BeamformLocalData {
     NodeExec exec;
     Shape shape;  // chirps = NV, tx = 1, rx = E*C so that vel() == NV
+    IoTypes io;
 };
 
 vx_status beamform_shape(vx_node node, vx_reference input, Shape& s) {
     TensorInfo in;
-    if (!query_tensor(input, in) || in.dtype != VX_TYPE_INT16 || in.nd != 4 || in.dims[0] % 2)
+    if (!query_tensor(input, in) || !is_sample_type(in.dtype) || in.nd != 4 || in.dims[0] % 2)
         return VX_ERROR_INVALID_FORMAT;
     s.cols = (int)(in.dims[0] / 2);
     s.rows = (int)in.dims[1];
@@ -65,12 +66,13 @@ vx_status VX_CALLBACK validateBeamformFFT(vx_node node, const vx_reference p[], 
     vx_status st = beamform_shape(node, p[0], s);
     if (st != VX_SUCCESS) return st;
     const vx_size out[4] = {2 * (vx_size)s.rows, (vx_size)s.cols, (vx_size)s.vel(), (vx_size)s.ranges};
-    return set_tensor_meta(meta[1], VX_TYPE_INT16, 4, out);
+    return set_tensor_meta(meta[1], output_sample_type(p[1]), 4, out);
 }
 
 vx_status VX_CALLBACK initializeBeamformFFT(vx_node node, const vx_reference p[], vx_uint32) {
     auto* data = new BeamformLocalData{};
     vx_status s = beamform_shape(node, p[0], data->shape);
+    data->io = io_types(p[0], p[1]);
     if (s == VX_SUCCESS) s = query_node_exec(node, data->exec);
     if (s == VX_SUCCESS) s = vxSetNodeAttribute(node, VX_NODE_LOCAL_DATA_PTR, &data, sizeof(data));
     if (s != VX_SUCCESS) delete data;
@@ -83,12 +85,12 @@ vx_status VX_CALLBACK processBeamformFFT(vx_node node, const vx_reference p[], v
     if (s != VX_SUCCESS || !data) return VX_FAILURE;
     vx_int32 mode = 0;
     if (!read_mode(p[2], mode)) return VX_ERROR_INVALID_VALUE;
-    auto in = (const int16_t*)tensor_data(p[0], data->exec);
-    auto out = (int16_t*)tensor_data(p[1], data->exec);
+    const void* in = tensor_data(p[0], data->exec);
+    void* out = tensor_data(p[1], data->exec);
     if (!in || !out) return VX_ERROR_INVALID_REFERENCE;
     if (data->exec.gpu)
-        return hip_beamform_fft(in, out, data->shape, mode, 0, data->exec.stream) ? VX_FAILURE : VX_SUCCESS;
-    beamform_fft_cpu(in, out, data->shape, mode, data->exec.cpu_threads);
+        return hip_beamform_fft(in, out, data->shape, mode, 0, data->exec.stream, data->io) ? VX_FAILURE : VX_SUCCESS;
+    beamform_fft_cpu(in, out, data->shape, mode, data->exec.cpu_threads, data->io);
     return VX_SUCCESS;
 }
 

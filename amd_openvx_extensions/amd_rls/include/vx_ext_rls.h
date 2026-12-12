@@ -33,15 +33,21 @@ THE SOFTWARE.
  *
  * Load with <tt>vxLoadKernels(context, "vx_rls")</tt> (GDF: <tt>import vx_rls</tt>).
  *
- * Data: all cubes are \ref VX_TYPE_INT16 tensors of complex samples with I/Q interleaved, so
- * dims[0] == 2 (2*C for the virtual array, 2*E for the beam cube). OpenVX tensor dims are innermost-first:
+ * Data: cubes are \ref VX_TYPE_INT16, \ref VX_TYPE_FLOAT16 (IEEE binary16), \ref VX_TYPE_INT32 or
+ * \ref VX_TYPE_FLOAT32 tensors of complex
+ * samples with I/Q interleaved, so dims[0] == 2 (2*C for the virtual array, 2*E for the beam cube).
+ * Each node takes its input type from the input tensor and its output type from the output
+ * tensor, in any combination. OpenVX tensor dims are innermost-first:
  * a cube described as [range][bin][rx] has dims {2, RX, N, R}.
  *  - Raw cube      [chirp N][rx RX][range R]           dims {2, R, RX, N}
  *  - Doppler cube  [range R][bin N][rx RX]             dims {2, RX, N, R}
  *  - Virtual array [range R][vel NV][row E][col C]     dims {2*C, E, NV, R}
  *  - Beam cube     [range R][vel NV][az C][elev E]     dims {2*E, C, NV, R}
  *
- * Arithmetic is float32; outputs are rounded to nearest-even and saturated to int16.
+ * Arithmetic is float32. INT16 outputs are rounded to nearest-even and saturated to int16;
+ * FLOAT16 outputs are saturated to +-65504 and rounded to nearest-even (no rounding to integers);
+ * INT32 outputs are rounded to nearest-even and saturated to int32; FLOAT32 outputs are the float32
+ * result unchanged.
  * Sizes: N, TX, E, C powers of two; N <= 4096; E <= 16; E*C <= 1024; TX*RX == E*C; NV = N/TX.
  *
  * Device: when the context affinity is GPU (\ref VX_CONTEXT_ATTRIBUTE_AMD_AFFINITY, RunVX
@@ -93,15 +99,16 @@ enum vx_rls_beamform_mode_e {
 
 /*! \brief [Graph] Doppler FFT: FFT-N over chirps for every (range, RX), scaled by 1/N.
  * \param [in] graph The graph.
- * \param [in] input Raw cube, \ref VX_TYPE_INT16, dims {2, R, RX, N}.
- * \param [out] output Doppler cube, \ref VX_TYPE_INT16, dims {2, RX, N, R}.
+ * \param [in] input Raw cube (INT16, FLOAT16, INT32 or FLOAT32), dims {2, R, RX, N}.
+ * \param [out] output Doppler cube (INT16, FLOAT16, INT32 or FLOAT32), dims {2, RX, N, R}.
  * \param [in] window Optional slow-time window, \ref VX_TYPE_FLOAT32, dims {N}; NULL for rectangular.
  * \return A node; check with \ref vxGetStatus. \ingroup group_vx_rls */
 SHARED_PUBLIC vx_node VX_API_CALL vxExtRlsDopplerFFT(vx_graph graph, vx_tensor input, vx_tensor output,
                                                     vx_tensor window);
 
 /*! \brief [Graph] DDMA map: demultiplexes the Doppler cube into the virtual array of every
- * (range, velocity) cell. TX \c tx is read at Doppler bin (v + NV*h + NV*tx) mod N; lossless gather.
+ * (range, velocity) cell. TX \c tx is read at Doppler bin (v + NV*h + NV*tx) mod N. A lossless
+ * gather when the input and output types match; otherwise each value is converted.
  * \param [in] input Doppler cube, dims {2, RX, N, R}.
  * \param [out] output Virtual array cube, dims {2*C, E, NV, R}.
  * \param [in] hypothesis \ref VX_TYPE_INT32 scalar: velocity-ambiguity hypothesis h (supplied, not estimated).

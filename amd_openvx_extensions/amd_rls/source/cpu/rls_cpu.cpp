@@ -91,9 +91,32 @@ void parallel_for(int nthreads, int total, F f) {
     cpu::parallel_run(nthreads, total, [](void* ctx, int i) { (*(F*)ctx)(i); }, &f);
 }
 
-inline void store(int16_t* p, cf v, float scale) {
-    p[0] = round_sat_i16(v.re * scale);
-    p[1] = round_sat_i16(v.im * scale);
+// Element access by data type: index i counts values (two per complex sample).
+inline float load(const void* p, size_t i, DataType t) {
+    switch (t) {
+        case DATA_FLOAT16: return half_to_float(((const uint16_t*)p)[i]);
+        case DATA_INT32: return (float)((const int32_t*)p)[i];
+        case DATA_FLOAT32: return ((const float*)p)[i];
+        default: return (float)((const int16_t*)p)[i];
+    }
+}
+
+inline void put(void* p, size_t i, float x, DataType t) {
+    switch (t) {
+        case DATA_FLOAT16:
+            x = x < -65504.f ? -65504.f : x;
+            x = x > 65504.f ? 65504.f : x;
+            ((uint16_t*)p)[i] = float_to_half(x);
+            break;
+        case DATA_INT32: ((int32_t*)p)[i] = round_sat_i32(x); break;
+        case DATA_FLOAT32: ((float*)p)[i] = x; break;
+        default: ((int16_t*)p)[i] = round_sat_i16(x);
+    }
+}
+
+inline void store(void* p, size_t i, cf v, float scale, DataType t) {
+    put(p, i, v.re * scale, t);
+    put(p, i + 1, v.im * scale, t);
 }
 
 inline size_t doppler_bin(const Shape& s, int v, int h, int tx) {
@@ -101,17 +124,17 @@ inline size_t doppler_bin(const Shape& s, int v, int h, int tx) {
 }
 
 // Gather the virtual array of cell (r, vi) from the Doppler cube into A[e*C + c].
-void gather_cell(const int16_t* D, const Shape& s, const int16_t* lut, int h, int r, int vi, cf* A) {
+void gather_cell(const void* D, DataType t, const Shape& s, const int16_t* lut, int h, int r, int vi, cf* A) {
     const int v = vi - s.vel() / 2;
     for (int j = 0; j < s.rows * s.cols; ++j) {
         const int tx = lut[j] / s.rx, rx = lut[j] % s.rx;
-        const int16_t* p = D + (((size_t)r * s.chirps + doppler_bin(s, v, h, tx)) * s.rx + rx) * 2;
-        A[j] = {(float)p[0], (float)p[1]};
+        const size_t i = (((size_t)r * s.chirps + doppler_bin(s, v, h, tx)) * s.rx + rx) * 2;
+        A[j] = {load(D, i, t), load(D, i + 1, t)};
     }
 }
 
 // Azimuth FFT on each row of A, then write B[r][vi][a][e] (optionally after the elevation FFT).
-void beamform_cell(cf* A, const Shape& s, int mode, int16_t* out_cell) {
+void beamform_cell(cf* A, const Shape& s, int mode, void* out, size_t out_cell, DataType t) {
     const int E = s.rows, C = s.cols;
     for (int e = 0; e < E; ++e) fft(&A[e * C], C);
     cf col[kMaxRows];
@@ -119,11 +142,61 @@ void beamform_cell(cf* A, const Shape& s, int mode, int16_t* out_cell) {
     for (int a = 0; a < C; ++a) {
         for (int e = 0; e < E; ++e) col[e] = A[e * C + a];
         if (mode == BEAMFORM_AZIMUTH_ELEVATION) fft(col, E, true);
-        for (int e = 0; e < E; ++e) store(out_cell + ((size_t)a * E + e) * 2, col[e], scale);
+        for (int e = 0; e < E; ++e) store(out, (out_cell + (size_t)a * E + e) * 2, col[e], scale, t);
     }
 }
 
 }  // namespace
+
+// IEEE binary16 conversions in software (exact; used by the scalar reference and the baseline
+// SIMD build; the AVX2 / AVX-512 builds use the F16C instructions).
+float half_to_float(uint16_t h) {
+    uint32_t sign = (uint32_t)(h & 0x8000u) << 16, exp = (h >> 10) & 0x1Fu, mant = h & 0x3FFu, bits;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {  // subnormal: normalize
+            exp = 113;
+            while (!(mant & 0x400u)) {
+                mant <<= 1;
+                --exp;
+            }
+            bits = sign | (exp << 23) | ((mant & 0x3FFu) << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112) << 23) | (mant << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+uint16_t float_to_half(float value) {
+    uint32_t f;
+    std::memcpy(&f, &value, sizeof(f));
+    const uint32_t sign = f & 0x80000000u;
+    f ^= sign;
+    uint16_t o;
+    if (f >= 0x47800000u) {  // >= 65536 (rounds to Inf), Inf or NaN
+        o = f > 0x7F800000u ? 0x7E00 : 0x7C00;
+    } else if (f < 0x38800000u) {  // below the smallest normal: subnormal or zero
+        // Adding 0.5 aligns the 10 mantissa bits at the bottom; the FPU rounds to nearest-even.
+        float x;
+        std::memcpy(&x, &f, sizeof(x));
+        x += 0.5f;
+        uint32_t b;
+        std::memcpy(&b, &x, sizeof(b));
+        o = (uint16_t)(b - 0x3F000000u);
+    } else {
+        const uint32_t mant_odd = (f >> 13) & 1u;
+        f += 0xC8000FFFu;  // rebias the exponent (-112 << 23) and add the rounding bias
+        f += mant_odd;     // ties to even
+        o = (uint16_t)(f >> 13);
+    }
+    return (uint16_t)(o | (sign >> 16));
+}
 
 const char* check_doppler_shape(int chirps, int rx, int ranges) {
     if (!is_pow2(chirps) || chirps < 2 || chirps > kMaxFft) return "chirps must be a power of two in [2, 4096]";
@@ -164,52 +237,68 @@ const char* build_gather_lut(const Shape& s, const int32_t* map, std::vector<int
     return nullptr;
 }
 
-static void doppler_fft_scalar(const int16_t* in, int16_t* out, int chirps, int rx, int ranges, const float* window,
-                     int num_threads) {
+static void doppler_fft_scalar(const void* in, void* out, int chirps, int rx, int ranges, const float* window,
+                               int num_threads, IoTypes io) {
     const float scale = 1.0f / (float)chirps;
     parallel_for(num_threads, rx * ranges, [&](int item) {
         cf* s = (cf*)cpu::scratch(0, sizeof(cf) * chirps);
         const int x = item / ranges, r = item % ranges;  // all ranges of RX0, then RX1, ...
         for (int c = 0; c < chirps; ++c) {
-            const int16_t* p = in + (((size_t)c * rx + x) * ranges + r) * 2;
-            s[c] = window ? cf{p[0] * window[c], p[1] * window[c]} : cf{(float)p[0], (float)p[1]};
+            const size_t i = (((size_t)c * rx + x) * ranges + r) * 2;
+            const float re = load(in, i, io.in), im = load(in, i + 1, io.in);
+            s[c] = window ? cf{re * window[c], im * window[c]} : cf{re, im};
         }
         fft(s, chirps);
-        for (int b = 0; b < chirps; ++b) store(out + (((size_t)r * chirps + b) * rx + x) * 2, s[b], scale);
+        for (int b = 0; b < chirps; ++b) store(out, (((size_t)r * chirps + b) * rx + x) * 2, s[b], scale, io.out);
     });
 }
 
-void ddma_map_cpu(const int16_t* in, int16_t* out, const Shape& s, const int16_t* lut, int h, int num_threads) {
+// Pure gather. Same input and output type: the samples are copied unchanged; otherwise each
+// value is converted through float32 like any other output.
+void ddma_map_cpu(const void* in, void* out, const Shape& s, const int16_t* lut, int h, int num_threads, IoTypes io) {
     const int n = s.rows * s.cols;
-    parallel_for(num_threads, s.ranges * s.vel(), [&](int cell) {
-        const int r = cell / s.vel(), vi = cell % s.vel(), v = vi - s.vel() / 2;
-        int16_t* o = out + (size_t)cell * n * 2;
-        for (int j = 0; j < n; ++j) {
-            const int tx = lut[j] / s.rx, rx = lut[j] % s.rx;
-            const int16_t* p = in + (((size_t)r * s.chirps + doppler_bin(s, v, h, tx)) * s.rx + rx) * 2;
-            o[2 * j] = p[0];
-            o[2 * j + 1] = p[1];
-        }
-    });
+    // Sizes as locals: a uint32_t store may alias the int fields of Shape, which would make the
+    // compiler reload them (and redo the divisions) for every sample.
+    const int NV = s.vel(), RX = s.rx, N = s.chirps;
+    // copy(o, i): output complex sample o from input complex sample i.
+    auto gather = [&](auto copy) {
+        parallel_for(num_threads, s.ranges * NV, [=](int cell) {
+            const int r = cell / NV, v = cell % NV - NV / 2;
+            for (int j = 0; j < n; ++j) {
+                const int tx = lut[j] / RX, rx = lut[j] % RX;
+                const int bin = (v + NV * h + NV * tx) & (N - 1);
+                copy((size_t)cell * n + j, ((size_t)r * N + bin) * RX + rx);
+            }
+        });
+    };
+    if (io.in == io.out && data_type_size(io.in) == 2)
+        gather([d = (uint32_t*)out, x = (const uint32_t*)in](size_t o, size_t i) { d[o] = x[i]; });
+    else if (io.in == io.out)
+        gather([d = (uint64_t*)out, x = (const uint64_t*)in](size_t o, size_t i) { d[o] = x[i]; });
+    else
+        gather([=](size_t o, size_t i) {
+            put(out, 2 * o, load(in, 2 * i, io.in), io.out);
+            put(out, 2 * o + 1, load(in, 2 * i + 1, io.in), io.out);
+        });
 }
 
-static void beamform_fft_scalar(const int16_t* in, int16_t* out, const Shape& s, int mode, int num_threads) {
+static void beamform_fft_scalar(const void* in, void* out, const Shape& s, int mode, int num_threads, IoTypes io) {
     const int n = s.rows * s.cols;
     parallel_for(num_threads, s.ranges * s.vel(), [&](int cell) {
         cf* A = (cf*)cpu::scratch(0, sizeof(cf) * n);
-        const int16_t* p = in + (size_t)cell * n * 2;
-        for (int j = 0; j < n; ++j) A[j] = {(float)p[2 * j], (float)p[2 * j + 1]};
-        beamform_cell(A, s, mode, out + (size_t)cell * n * 2);
+        const size_t base = (size_t)cell * n * 2;
+        for (int j = 0; j < n; ++j) A[j] = {load(in, base + 2 * j, io.in), load(in, base + 2 * j + 1, io.in)};
+        beamform_cell(A, s, mode, out, (size_t)cell * n, io.out);
     });
 }
 
-static void ddma_beamform_scalar(const int16_t* in, int16_t* out, const Shape& s, const int16_t* lut, int h, int mode,
-                       int num_threads) {
+static void ddma_beamform_scalar(const void* in, void* out, const Shape& s, const int16_t* lut, int h, int mode,
+                                 int num_threads, IoTypes io) {
     const int n = s.rows * s.cols;
     parallel_for(num_threads, s.ranges * s.vel(), [&](int cell) {
         cf* A = (cf*)cpu::scratch(0, sizeof(cf) * n);
-        gather_cell(in, s, lut, h, cell / s.vel(), cell % s.vel(), A);
-        beamform_cell(A, s, mode, out + (size_t)cell * n * 2);
+        gather_cell(in, io.in, s, lut, h, cell / s.vel(), cell % s.vel(), A);
+        beamform_cell(A, s, mode, out, (size_t)cell * n, io.out);
     });
 }
 
@@ -401,12 +490,13 @@ bool isa_supported(CpuIsa isa) {
             return true;
 #if RLS_HAVE_AVX2
         case CPU_ISA_AVX2:
-            return __builtin_cpu_supports("avx2");
+            return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("f16c");
 #endif
 #if RLS_HAVE_AVX512
         case CPU_ISA_AVX512:
             return __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-                   __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl");
+                   __builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl") &&
+                   __builtin_cpu_supports("f16c");
 #endif
         default:
             return false;
@@ -463,21 +553,21 @@ bool set_cpu_isa(CpuIsa isa) {
     return true;
 }
 
-void doppler_fft_cpu(const int16_t* in, int16_t* out, int chirps, int rx, int ranges, const float* window,
-                     int num_threads) {
-    if (const cpu::Kernels* k = kernels(cpu_isa())) k->doppler(in, out, chirps, rx, ranges, window, num_threads);
-    else doppler_fft_scalar(in, out, chirps, rx, ranges, window, num_threads);
+void doppler_fft_cpu(const void* in, void* out, int chirps, int rx, int ranges, const float* window, int num_threads,
+                     IoTypes io) {
+    if (const cpu::Kernels* k = kernels(cpu_isa())) k->doppler(in, out, chirps, rx, ranges, window, num_threads, io);
+    else doppler_fft_scalar(in, out, chirps, rx, ranges, window, num_threads, io);
 }
 
-void beamform_fft_cpu(const int16_t* in, int16_t* out, const Shape& s, int mode, int num_threads) {
-    if (const cpu::Kernels* k = kernels(cpu_isa())) k->beamform(in, out, s, nullptr, 0, mode, num_threads);
-    else beamform_fft_scalar(in, out, s, mode, num_threads);
+void beamform_fft_cpu(const void* in, void* out, const Shape& s, int mode, int num_threads, IoTypes io) {
+    if (const cpu::Kernels* k = kernels(cpu_isa())) k->beamform(in, out, s, nullptr, 0, mode, num_threads, io);
+    else beamform_fft_scalar(in, out, s, mode, num_threads, io);
 }
 
-void ddma_beamform_cpu(const int16_t* in, int16_t* out, const Shape& s, const int16_t* lut, int h, int mode,
-                       int num_threads) {
-    if (const cpu::Kernels* k = kernels(cpu_isa())) k->beamform(in, out, s, lut, h, mode, num_threads);
-    else ddma_beamform_scalar(in, out, s, lut, h, mode, num_threads);
+void ddma_beamform_cpu(const void* in, void* out, const Shape& s, const int16_t* lut, int h, int mode,
+                       int num_threads, IoTypes io) {
+    if (const cpu::Kernels* k = kernels(cpu_isa())) k->beamform(in, out, s, lut, h, mode, num_threads, io);
+    else ddma_beamform_scalar(in, out, s, lut, h, mode, num_threads, io);
 }
 
 }  // namespace rls

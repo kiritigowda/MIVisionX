@@ -27,9 +27,9 @@ THE SOFTWARE.
 
 namespace rls {
 
-int hip_doppler_fft(const int16_t*, int16_t*, int, int, int, const float*, int, void*) { return -1; }
-int hip_ddma_map(const int16_t*, int16_t*, const Shape&, const int16_t*, int, void*) { return -1; }
-int hip_beamform_fft(const int16_t*, int16_t*, const Shape&, int, int, void*) { return -1; }
-int hip_ddma_beamform(const int16_t*, int16_t*, const Shape&, const int16_t*, int, int, int, void*) { return -1; }
+int hip_doppler_fft(const void*, void*, int, int, int, const float*, int, void*, IoTypes) { return -1; }
+int hip_ddma_map(const void*, void*, const Shape&, const int16_t*, int, void*, IoTypes) { return -1; }
+int hip_beamform_fft(const void*, void*, const Shape&, int, int, void*, IoTypes) { return -1; }
+int hip_ddma_beamform(const void*, void*, const Shape&, const int16_t*, int, int, int, void*, IoTypes) { return -1; }
 
 }  // namespace rls

@@ -24,4 +24,5 @@ THE SOFTWARE.
 #define RLS_SIMD_W 4
 #define RLS_SIMD_TABLE kKernelsBaseline
 #define RLS_SIMD_NAME "baseline"
+#define RLS_SIMD_F16C 0
 #include "rls_cpu_simd.inc"

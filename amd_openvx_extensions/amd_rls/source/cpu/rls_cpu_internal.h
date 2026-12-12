@@ -53,15 +53,15 @@ void* scratch(int slot, size_t bytes);
 void* shared_acquire(size_t bytes);
 void shared_release();
 
-// One SIMD variant of the CPU kernels.
+// One SIMD variant of the CPU kernels. Samples are int16 or fp16 (io); see rls_compute.h.
 struct Kernels {
     const char* name;
-    void (*doppler)(const int16_t* in, int16_t* out, int chirps, int rx, int ranges, const float* window,
-                    int num_threads);
+    void (*doppler)(const void* in, void* out, int chirps, int rx, int ranges, const float* window,
+                    int num_threads, IoTypes io);
     // lut != nullptr: `in` is the Doppler cube and the DDMA gather is fused; otherwise `in` is
     // the virtual array cube.
-    void (*beamform)(const int16_t* in, int16_t* out, const Shape& s, const int16_t* lut, int h, int mode,
-                     int num_threads);
+    void (*beamform)(const void* in, void* out, const Shape& s, const int16_t* lut, int h, int mode,
+                     int num_threads, IoTypes io);
 };
 
 extern const Kernels kKernelsBaseline;

@@ -51,6 +51,15 @@ bool tensor_is(vx_reference ref, vx_enum dtype, vx_size nd, const vx_size* dims)
 bool read_i32(vx_reference ref, vx_int32& value);
 vx_status set_tensor_meta(vx_meta_format meta, vx_enum dtype, vx_size nd, const vx_size* dims);
 
+// Sample data types: VX_TYPE_INT16, VX_TYPE_FLOAT16, VX_TYPE_INT32 or VX_TYPE_FLOAT32 (complex I/Q
+// interleaved).
+bool is_sample_type(vx_enum dtype);
+// Output data type of a node: the declared type of the output tensor when it is a sample type,
+// otherwise VX_TYPE_INT16.
+vx_enum output_sample_type(vx_reference output);
+// Input / output sample types of a node, from its input and output tensors.
+IoTypes io_types(vx_reference input, vx_reference output);
+
 // Validator helper for DDMAMap / DDMABeamform: derives the array shape from the Doppler cube
 // {2, RX, N, R} and the num_tx / array_rows scalars, and checks the optional map tensor.
 vx_status ddma_shape(vx_node node, vx_reference input, vx_reference num_tx, vx_reference array_rows,

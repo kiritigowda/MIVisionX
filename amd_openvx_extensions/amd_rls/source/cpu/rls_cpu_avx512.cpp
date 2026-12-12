@@ -24,4 +24,9 @@ THE SOFTWARE.
 #define RLS_SIMD_W 16
 #define RLS_SIMD_TABLE kKernelsAvx512
 #define RLS_SIMD_NAME "avx512"
+#if defined(__F16C__) && defined(__FLT16_MAX__)  // compiler supports _Float16
+#define RLS_SIMD_F16C 1
+#else
+#define RLS_SIMD_F16C 0
+#endif
 #include "rls_cpu_simd.inc"
