@@ -141,8 +141,8 @@ int main(int argc, char** argv) {
     check(chain == fused, "DDMAMap + BeamformFFT == DDMABeamform (bit-exact)");
     const int diff = max_diff(fused, ref);
     char what[96];
-    snprintf(what, sizeof(what), "graph vs compute API: max |diff| %d LSB (%s)", diff, gpu ? "<= 1" : "== 0");
-    check(gpu ? diff <= 1 : diff == 0, what);
+    snprintf(what, sizeof(what), "graph vs compute API: max |diff| %d LSB (== 0)", diff);
+    check(diff == 0, what);
     check(vxProcessGraph(g) == VX_SUCCESS, "vxProcessGraph again (cached map / tables)");
     vxReleaseGraph(&g);
 
@@ -173,10 +173,10 @@ int main(int argc, char** argv) {
         ddma_beamform_cpu(dop_h.data(), ref_i.data(), s, lut.data(), h, VX_RLS_BEAMFORM_AZIMUTH_ELEVATION, 0, hi);
         const double dh = max_diff_f16(hchain, ref_h);
         const int di = max_diff(ifused, ref_i);
-        snprintf(what, sizeof(what), "fp16: fp16 chain vs compute API: max |diff| %.4g (%s)", dh, gpu ? "<= 1" : "== 0");
-        check(gpu ? dh <= 1.0 : dh == 0, what);
-        snprintf(what, sizeof(what), "fp16: int16 fused vs compute API: max |diff| %d LSB (%s)", di, gpu ? "<= 1" : "== 0");
-        check(gpu ? di <= 1 : di == 0, what);
+        snprintf(what, sizeof(what), "fp16: fp16 chain vs compute API: max |diff| %.4g (== 0)", dh);
+        check(dh == 0, what);
+        snprintf(what, sizeof(what), "fp16: int16 fused vs compute API: max |diff| %d LSB (== 0)", di);
+        check(di == 0, what);
         vxReleaseGraph(&gh);
         for (vx_tensor* t : {&th_in, &th_chain, &ti_fused}) vxReleaseTensor(t);
     }
@@ -210,12 +210,10 @@ int main(int argc, char** argv) {
         beamform_fft_cpu(arr_i.data(), ref_f.data(), s, VX_RLS_BEAMFORM_AZIMUTH_ELEVATION, 0, if_);
         ddma_beamform_cpu(dop_f.data(), ref_i.data(), s, lut.data(), h, VX_RLS_BEAMFORM_AZIMUTH_ELEVATION, 0, fi);
         const double df = max_diff_t(fchain, ref_f), di = max_diff_t(ifused, ref_i);
-        // GPU: the float32 Doppler cube can differ in the last bits (fused multiply-add), so the
-        // int32 array can differ by 1 and the chain output by a small amount.
-        snprintf(what, sizeof(what), "f32/i32: f32 chain vs compute API: max |diff| %.3g (%s)", df, gpu ? "<= 0.05" : "== 0");
-        check(gpu ? df <= 0.05 : df == 0, what);
-        snprintf(what, sizeof(what), "f32/i32: i32 fused vs compute API: max |diff| %.0f (%s)", di, gpu ? "<= 1" : "== 0");
-        check(gpu ? di <= 1 : di == 0, what);
+        snprintf(what, sizeof(what), "f32/i32: f32 chain vs compute API: max |diff| %.3g (== 0)", df);
+        check(df == 0, what);
+        snprintf(what, sizeof(what), "f32/i32: i32 fused vs compute API: max |diff| %.0f (== 0)", di);
+        check(di == 0, what);
         vxReleaseGraph(&gf);
         for (vx_tensor* t : {&tf_in, &tf_chain, &ti_fused}) vxReleaseTensor(t);
     }

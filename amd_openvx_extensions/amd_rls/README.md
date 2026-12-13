@@ -104,10 +104,9 @@ above 2^24 are not all representable in fp16 and float32 respectively, and are r
 nearest representable value. `DDMAMap` copies samples unchanged when the input and output types
 match.
 
-All CPU paths give bit-identical results for every type combination. The CPU and HIP
-implementations agree to within 1 LSB for integer output, within one fp16 rounding step for fp16
-output, and to within float32 rounding (about 1e-4 at the golden data's scale) for float32
-output.
+All CPU paths and the HIP path give bit-identical results for every type combination: they use
+the same twiddle table and butterfly order, and both are built without fused multiply-add
+(`-ffp-contract=off`).
 
 The kernels have been validated against independent reference golden data for a 16 TX x 16 RX
 radar (1024 chirps, 512 range bins, 4 x 64 array) over five velocity hypotheses:
@@ -139,6 +138,7 @@ The target follows the OpenVX context affinity, in the same way as `vx_rpp`:
   * work directly on device buffers (`VX_TENSOR_BUFFER_HIP`)
   * launch on the graph's HIP stream
   * keep intermediate cubes, including virtual tensors, in device memory
+  * give the same bits as the CPU path
 
   Applications can supply device-resident input with `vxCreateTensorFromHandle(...,
   VX_MEMORY_TYPE_HIP)` and `vxSwapTensorHandle`.
@@ -195,7 +195,7 @@ for `GPU_TARGETS` when the backend is `HIP`; otherwise only the CPU path is buil
 | Program | What it checks |
 |---------|----------------|
 | `rls_compute_test` | CPU kernels against a double-precision DFT model over several array configurations; chain == fused == multithreaded; every SIMD path bit-identical to the scalar reference for all 16 int16 / fp16 / int32 / float32 type combinations; input and output type conversions; float32, int32 and fp16 accuracy; shape and map validation |
-| `rls_test_vx [cpu\|gpu]` | Loads the module through OpenVX and runs a graph with virtual intermediates (chain and fused, window, custom map, negative hypothesis), then with fp16 tensors and with float32 / int32 tensors. Also checks validator rejections and load / unload / reload |
+| `rls_test_vx [cpu\|gpu]` | Loads the module through OpenVX and runs a graph with virtual intermediates (chain and fused, window, custom map, negative hypothesis), then with fp16 tensors and with float32 / int32 tensors; every output must equal the CPU compute API exactly, on either affinity. Also checks validator rejections and load / unload / reload |
 | `rls_bench` | Per-kernel latency on the CPU or HIP with device-resident buffers. HIP results are compared with the CPU |
 
 ```shell

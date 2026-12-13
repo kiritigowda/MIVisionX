@@ -71,6 +71,8 @@ if(RLS_ENABLE_HIP)
     set_target_properties(rls_hip PROPERTIES POSITION_INDEPENDENT_CODE ON)
     # hip::device carries the --offload-arch flags (GPU_TARGETS); keep it private to the HIP source.
     target_link_libraries(rls_hip PUBLIC hip::host PRIVATE hip::device)
+    # As on the CPU: no fused multiply-add, so the HIP results are bit-identical to the CPU ones.
+    target_compile_options(rls_hip PRIVATE -ffp-contract=off)
     target_link_libraries(rls_compute PUBLIC rls_hip)
 else()
     message("-- ${Green}vx_rls -- Building with CPU backend${ColourReset}")

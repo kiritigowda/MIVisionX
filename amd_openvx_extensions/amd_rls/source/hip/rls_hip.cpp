@@ -23,12 +23,16 @@ THE SOFTWARE.
 // HIP back end of the vx_rls kernels (float32 internal; int16, fp16, int32 or float32 I/O), device
 // pointers only.
 //
-// Doppler FFT : a workgroup walks work items (rx, tile of ranges); tile = 4096/N ranges so the
-//               FFTs of one item fit in 32 KiB of shared memory.
-// Beamforming : a workgroup walks work items of max(1, 512/(E*C)) cells (range, velocity); the
+// Doppler FFT : a workgroup walks work items of ROWS = min(64, 8192/N) FFT rows: XT receive
+//               channels x ROWS/XT consecutive ranges (XT = 4, 2 or 1, dividing RX), so the D
+//               stores cover XT adjacent channels. The radix-2 stages run in groups of up to 4 in
+//               registers (one shared-memory exchange per group, not per stage); the first group
+//               reads the cube directly and the last one writes it.
+// Beamforming : a workgroup walks work items of max(1, 2048/(E*C)) cells (range, velocity); the
 //               virtual arrays are gathered (from the Doppler cube via the DDMA table, or from a
-//               mapped cube) into shared memory in bit-reversed order, E*FFT-C per cell, then per
-//               azimuth bin either a scaled pack of the E rows or an elevation FFT-E.
+//               mapped cube) in bit-reversed order, E*FFT-C per cell (radix-2 stages in register
+//               groups of 3), then per azimuth bin either a scaled pack of the E rows or an
+//               elevation FFT-E.
 // DDMA map    : one thread per output element (pure gather).
 // Work distribution is grid-stride, so any workgroup count produces the full output.
 #include <hip/hip_runtime.h>
@@ -53,7 +57,8 @@ namespace rls {
 namespace {
 
 constexpr int kThreads = 256;
-constexpr int kSharedComplex = 4096;  // complex values of shared memory per workgroup (32 KiB)
+constexpr int kDopplerComplex = 8192;    // Doppler: complex values of shared memory per workgroup (64 KiB)
+constexpr int kBeamformComplex = 2048;   // beamforming: complex values per workgroup (16 KiB)
 
 // W4096^k = exp(-j 2 pi k / 4096); a size-n FFT uses stride 4096/n (same table as the CPU path).
 __device__ float2 g_tw[kMaxFft / 2];
@@ -111,51 +116,103 @@ __device__ __forceinline__ unsigned brev(unsigned v, int log2n) { return log2n ?
 
 // ---------------------------------------------------------------------------------------------
 // Doppler FFT-N over chirps: X[chirp][rx][range] -> D[range][bin][rx]
+// Radix-2 DIT on bit-reversed input; the stages run in groups of G <= 4: a thread holds the 2^G
+// elements of one butterfly group in registers and applies the G stages, with the same butterflies,
+// twiddles and operation order as a stage-by-stage FFT (results are bit-identical to it).
 // ---------------------------------------------------------------------------------------------
-template <int IN, int OUT>
+template <int LOG2N>
+struct DopplerTile {
+    static constexpr int N = 1 << LOG2N;
+    static constexpr int ROWS = std::min(64, kDopplerComplex / N);  // FFT rows per work item
+    static constexpr int LOG2ROWS = __builtin_ctz(ROWS);
+    static constexpr int GMAX = 4, NG = (LOG2N + GMAX - 1) / GMAX;  // stage groups
+    // Row rr stores element p at rr * N + (p ^ (rr & SWZ)): spreads the rows over the LDS banks
+    // when consecutive threads walk rows.
+    static constexpr int SWZ = std::min(N, 8) - 1;
+};
+
+template <int LOG2N, int IN, int OUT, int S0, int G, bool FIRST, bool LAST>
+__device__ __forceinline__ void doppler_group(float2* __restrict__ buf, const Word<IN>* __restrict__ in,
+                                              Word<OUT>* __restrict__ out, const float* __restrict__ window, int x0,
+                                              int r0, int rt_log, int RX, int R) {
+    using T = DopplerTile<LOG2N>;
+    constexpr int N = T::N, ROWS = T::ROWS, M = 1 << G, H = 1 << S0, PER_ROW = N / M;
+    // The first and last groups touch global memory: consecutive threads take consecutive rows
+    // (adjacent ranges / channels). The others take consecutive butterfly groups of one row.
+    constexpr bool ROW_INNER = FIRST || LAST;
+    for (int w = threadIdx.x; w < ROWS * PER_ROW; w += kThreads) {
+        const int rr = ROW_INNER ? w % ROWS : w / PER_ROW, g = ROW_INNER ? w / ROWS : w % PER_ROW;
+        const int j0 = g & (H - 1), base = (g >> S0) * H * M + j0;
+        const int x = x0 + (rr >> rt_log), r = r0 + (rr & ((1 << rt_log) - 1));
+        float2* row = buf + rr * N;
+        const int swz = rr & T::SWZ;
+        float2 e[M];
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const int p = base + m * H;
+            if constexpr (FIRST) {
+                const int c = brev(p, LOG2N);
+                e[m] = make_float2(0.f, 0.f);
+                if (r < R) {
+                    e[m] = unpack<IN>(in[((size_t)c * RX + x) * R + r]);
+                    if (window) e[m] = make_float2(e[m].x * window[c], e[m].y * window[c]);
+                }
+            } else {
+                e[m] = row[p ^ swz];
+            }
+        }
+#pragma unroll
+        for (int k = 0; k < G; ++k) {
+            const int step = kMaxFft / (H << (k + 1));
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                if (m & (1 << k)) continue;
+                const int j = j0 + (m & ((1 << k) - 1)) * H;  // position in the half-length block
+                const float2 u = e[m], v = cmul(e[m + (1 << k)], g_tw[j * step]);
+                e[m] = make_float2(u.x + v.x, u.y + v.y);
+                e[m + (1 << k)] = make_float2(u.x - v.x, u.y - v.y);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < M; ++m) {
+            const int p = base + m * H;
+            if constexpr (LAST) {
+                constexpr float scale = 1.0f / (float)N;
+                if (r < R) out[((size_t)r * N + p) * RX + x] = pack<OUT>(e[m].x * scale, e[m].y * scale);
+            } else {
+                row[p ^ swz] = e[m];
+            }
+        }
+    }
+    __syncthreads();
+}
+
+template <int LOG2N, int IN, int OUT, int GI>
+__device__ __forceinline__ void doppler_groups(float2* buf, const Word<IN>* in, Word<OUT>* out, const float* window,
+                                               int x0, int r0, int rt_log, int RX, int R) {
+    constexpr int NG = DopplerTile<LOG2N>::NG;
+    if constexpr (GI < NG) {
+        // LOG2N stages split as evenly as possible, larger groups first.
+        constexpr int base = LOG2N / NG, extra = LOG2N % NG;
+        constexpr int G = base + (GI < extra ? 1 : 0), S0 = GI * base + (GI < extra ? GI : extra);
+        doppler_group<LOG2N, IN, OUT, S0, G, GI == 0, GI == NG - 1>(buf, in, out, window, x0, r0, rt_log, RX, R);
+        doppler_groups<LOG2N, IN, OUT, GI + 1>(buf, in, out, window, x0, r0, rt_log, RX, R);
+    }
+}
+
+// Work item = XT = 2^xt_log channels x RT = ROWS / XT ranges; rtiles = ceil(R / RT).
+template <int LOG2N, int IN, int OUT>
 __global__ __launch_bounds__(kThreads) void doppler_kernel(const void* __restrict__ in_, void* __restrict__ out_,
-                                                           const float* __restrict__ window, int N, int log2N, int RX,
-                                                           int R, int tile, int tiles_per_rx) {
-    extern __shared__ float2 buf[];  // [tile][N]
+                                                           const float* __restrict__ window, int RX, int R,
+                                                           int xt_log, int rtiles) {
+    using T = DopplerTile<LOG2N>;
+    __shared__ float2 buf[T::ROWS * T::N];
     const Word<IN>* __restrict__ in = (const Word<IN>*)in_;
     Word<OUT>* __restrict__ out = (Word<OUT>*)out_;
-    const int t = threadIdx.x, total_items = RX * tiles_per_rx, half_n = N >> 1;
-    const float scale = 1.0f / (float)N;
-
+    const int rt_log = T::LOG2ROWS - xt_log, total_items = (RX >> xt_log) * rtiles;
     for (int item = blockIdx.x; item < total_items; item += gridDim.x) {
-        const int x = item / tiles_per_rx, r0 = (item % tiles_per_rx) * tile;
-        // Load X[c][x][r0 .. r0+tile) (contiguous ranges), bit-reversed placement.
-        for (int idx = t; idx < tile * N; idx += kThreads) {
-            const int c = idx / tile, rr = idx - c * tile, r = r0 + rr;
-            float2 v = make_float2(0.f, 0.f);
-            if (r < R) {
-                v = unpack<IN>(in[((size_t)c * RX + x) * R + r]);
-                if (window) v = make_float2(v.x * window[c], v.y * window[c]);
-            }
-            buf[rr * N + brev(c, log2N)] = v;
-        }
-        __syncthreads();
-        for (int len = 2; len <= N; len <<= 1) {
-            const int half = len >> 1, step = kMaxFft / len;
-            for (int b = t; b < tile * half_n; b += kThreads) {
-                const int rr = b / half_n, bb = b - rr * half_n;
-                const int j = bb & (half - 1), i = ((bb - j) << 1) + j;
-                float2* row = buf + rr * N;
-                const float2 u = row[i], v = cmul(row[i + half], g_tw[j * step]);
-                row[i] = make_float2(u.x + v.x, u.y + v.y);
-                row[i + half] = make_float2(u.x - v.x, u.y - v.y);
-            }
-            __syncthreads();
-        }
-        // D[r][bin][x]. 4 B stores at RX*4 B stride; widening them is a tuning item.
-        for (int idx = t; idx < tile * N; idx += kThreads) {
-            const int rr = idx >> log2N, bin = idx & (N - 1), r = r0 + rr;
-            if (r < R) {
-                const float2 s = buf[idx];
-                out[((size_t)r * N + bin) * RX + x] = pack<OUT>(s.x * scale, s.y * scale);
-            }
-        }
-        __syncthreads();
+        const int x0 = (item / rtiles) << xt_log, r0 = (item % rtiles) << rt_log;
+        doppler_groups<LOG2N, IN, OUT, 0>(buf, in, out, window, x0, r0, rt_log, RX, R);
     }
 }
 
@@ -212,11 +269,24 @@ __device__ __forceinline__ void fft_rows(float2* x) {
     }
 }
 
+// Virtual-array element j (= row * C + column) of a cell.
+template <bool FROM_DOPPLER, int IN>
+__device__ __forceinline__ float2 fetch_element(const Word<IN>* __restrict__ in, const int16_t* __restrict__ lut,
+                                                int cell, int j, int n, int N, int RX, int NV, int h) {
+    if (FROM_DOPPLER) {
+        const int r = cell / NV, vel = cell - r * NV - NV / 2;
+        const int src = lut[j], tx = src / RX, rx = src - tx * RX;
+        const int k = (vel + NV * h + NV * tx) & (N - 1);
+        return unpack<IN>(in[((size_t)r * N + k) * RX + rx]);
+    }
+    return unpack<IN>(in[(size_t)cell * n + j]);
+}
+
 template <bool FROM_DOPPLER, int E, int IN, int OUT>
 __global__ __launch_bounds__(kThreads) void beamform_kernel(const void* __restrict__ in_, void* __restrict__ out_,
                                                             const int16_t* __restrict__ lut, int N, int RX, int NV,
                                                             int C, int log2C, int h, int mode, int cpb, int ncells) {
-    extern __shared__ float2 s[];  // [cpb][E][C], rows in bit-reversed order
+    extern __shared__ float2 s[];  // [cpb][E][C]; element p of a row holds column brev(p)
     const Word<IN>* __restrict__ in = (const Word<IN>*)in_;
     Word<OUT>* __restrict__ out = (Word<OUT>*)out_;
     const int t = threadIdx.x, n = E * C, half_c = C >> 1;
@@ -225,34 +295,70 @@ __global__ __launch_bounds__(kThreads) void beamform_kernel(const void* __restri
 
     for (int item = blockIdx.x; item < total_items; item += gridDim.x) {
         const int cell0 = item * cpb;
-        for (int idx = t; idx < cpb * n; idx += kThreads) {
-            const int c = idx / n, j = idx - c * n, cell = cell0 + c;
-            const int e = j / C, a = j - e * C;
-            float2 v = make_float2(0.f, 0.f);
-            if (cell < ncells) {
-                if (FROM_DOPPLER) {
-                    const int r = cell / NV, vel = cell - r * NV - NV / 2;
-                    const int src = lut[j], tx = src / RX, rx = src - tx * RX;
-                    const int k = (vel + NV * h + NV * tx) & (N - 1);
-                    v = unpack<IN>(in[((size_t)r * N + k) * RX + rx]);
-                } else {
-                    v = unpack<IN>(in[(size_t)cell * n + j]);
+        if (C >= 8) {
+            // Radix-2 stages in groups of 3 in registers: a thread holds the 8 elements
+            // base + m*H, m < 8, and applies the group's stages (strides H, 2H, 4H). The last
+            // group may hold fewer stages; it then keeps H = C/8 and applies only its upper ones.
+            // The first group reads the input directly.
+            const int per_row_log = log2C - 3, groups = (log2C + 2) / 3;
+            for (int gi = 0; gi < groups; ++gi) {
+                const int s_lo = 3 * gi, s_hi = min(s_lo + 3, log2C), s0 = min(s_lo, log2C - 3), H = 1 << s0;
+                const int k_lo = s_lo - s0, k_hi = s_hi - s0;
+                for (int w = t; w < (cpb * E) << per_row_log; w += kThreads) {
+                    const int rr = w >> per_row_log, g = w & ((1 << per_row_log) - 1);
+                    const int j0 = g & (H - 1), base = ((g >> s0) << (s0 + 3)) + j0;
+                    float2* row = s + rr * C;
+                    float2 e[8];
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) {
+                        const int p = base + m * H;
+                        if (gi == 0) {
+                            const int cell = cell0 + rr / E;
+                            e[m] = cell < ncells ? fetch_element<FROM_DOPPLER, IN>(in, lut, cell, (rr % E) * C + (int)brev(p, log2C), n, N, RX, NV, h)
+                                                 : make_float2(0.f, 0.f);
+                        } else {
+                            e[m] = row[p];
+                        }
+                    }
+#pragma unroll
+                    for (int k = 0; k < 3; ++k) {
+                        if (k < k_lo || k >= k_hi) continue;
+                        const int step = kMaxFft / (H << (k + 1));
+#pragma unroll
+                        for (int m = 0; m < 8; ++m) {
+                            if (m & (1 << k)) continue;
+                            const int j = j0 + (m & ((1 << k) - 1)) * H;  // position in the half-length block
+                            const float2 u = e[m], v = cmul(e[m + (1 << k)], g_tw[j * step]);
+                            e[m] = make_float2(u.x + v.x, u.y + v.y);
+                            e[m + (1 << k)] = make_float2(u.x - v.x, u.y - v.y);
+                        }
+                    }
+#pragma unroll
+                    for (int m = 0; m < 8; ++m) row[base + m * H] = e[m];
                 }
+                __syncthreads();
             }
-            s[c * n + e * C + brev(a, log2C)] = v;
-        }
-        __syncthreads();
-        for (int len = 2; len <= C; len <<= 1) {
-            const int half = len >> 1, step = kMaxFft / len;
-            for (int b = t; b < cpb * E * half_c; b += kThreads) {
-                const int row = b / half_c, bb = b - row * half_c;
-                const int j = bb & (half - 1), i = ((bb - j) << 1) + j;
-                float2* base = s + row * C;
-                const float2 u = base[i], v = cmul(base[i + half], g_tw[j * step]);
-                base[i] = make_float2(u.x + v.x, u.y + v.y);
-                base[i + half] = make_float2(u.x - v.x, u.y - v.y);
+        } else {  // C = 2 or 4: one stage per pass
+            for (int idx = t; idx < cpb * n; idx += kThreads) {
+                const int c = idx / n, j = idx - c * n, cell = cell0 + c;
+                const int e = j / C, a = j - e * C;
+                const float2 v = cell < ncells ? fetch_element<FROM_DOPPLER, IN>(in, lut, cell, j, n, N, RX, NV, h)
+                                               : make_float2(0.f, 0.f);
+                s[c * n + e * C + brev(a, log2C)] = v;
             }
             __syncthreads();
+            for (int len = 2; len <= C; len <<= 1) {
+                const int half = len >> 1, step = kMaxFft / len;
+                for (int b = t; b < cpb * E * half_c; b += kThreads) {
+                    const int row = b / half_c, bb = b - row * half_c;
+                    const int j = bb & (half - 1), i = ((bb - j) << 1) + j;
+                    float2* base = s + row * C;
+                    const float2 u = base[i], v = cmul(base[i + half], g_tw[j * step]);
+                    base[i] = make_float2(u.x + v.x, u.y + v.y);
+                    base[i + half] = make_float2(u.x - v.x, u.y - v.y);
+                }
+                __syncthreads();
+            }
         }
         // One thread per (cell, azimuth bin): E elevation values, contiguous in the output.
         for (int idx = t; idx < cpb * C; idx += kThreads) {
@@ -340,7 +446,7 @@ template <bool FROM_DOPPLER>
 int launch_beamform(const void* d_in, void* d_out, const Shape& sh, const int16_t* d_lut, int h, int mode,
                     int num_blocks, void* stream, IoTypes io) {
     if (init_twiddles()) return -1;
-    const int n = sh.rows * sh.cols, cpb = std::max(1, 512 / n), ncells = sh.ranges * sh.vel();
+    const int n = sh.rows * sh.cols, cpb = std::max(1, kBeamformComplex / n), ncells = sh.ranges * sh.vel();
     const int blocks = resolve_blocks(num_blocks, (ncells + cpb - 1) / cpb);
     const size_t shmem = (size_t)cpb * n * sizeof(float2);
     const int log2C = log2i(sh.cols);
@@ -371,12 +477,26 @@ int launch_beamform(const void* d_in, void* d_out, const Shape& sh, const int16_
 int hip_doppler_fft(const void* d_in, void* d_out, int chirps, int rx, int ranges, const float* d_window,
                     int num_blocks, void* stream, IoTypes io) {
     if (init_twiddles()) return -1;
-    const int tile = std::min(kSharedComplex / chirps, ranges);
-    const int tiles_per_rx = (ranges + tile - 1) / tile;
-    const int blocks = resolve_blocks(num_blocks, (long)rx * tiles_per_rx);
+    const int log2n = log2i(chirps);
+    if (chirps < 2 || chirps > kMaxFft || (1 << log2n) != chirps || rx < 1 || ranges < 1) return -1;
+    const int rows = std::min(64, kDopplerComplex / chirps);
+    const int xt = std::min(rows, rx % 4 == 0 ? 4 : rx % 2 == 0 ? 2 : 1);  // channels per work item
+    const int xt_log = log2i(xt), rt = rows / xt, rtiles = (ranges + rt - 1) / rt;
+    const int blocks = resolve_blocks(num_blocks, (long)(rx / xt) * rtiles);
+    auto st = (hipStream_t)stream;
     with_types(io, [&](auto I, auto O) {
-        hipLaunchKernelGGL((doppler_kernel<decltype(I)::value, decltype(O)::value>), dim3(blocks), dim3(kThreads),
-                           (size_t)tile * chirps * sizeof(float2), (hipStream_t)stream, d_in, d_out, d_window, chirps, log2i(chirps), rx, ranges, tile, tiles_per_rx);
+        constexpr int IN = decltype(I)::value, OUT = decltype(O)::value;
+#define RLS_LAUNCH_DOPPLER(L)                                                                                \
+    case L:                                                                                                   \
+        hipLaunchKernelGGL((doppler_kernel<L, IN, OUT>), dim3(blocks), dim3(kThreads), 0, st, d_in, d_out,    \
+                           d_window, rx, ranges, xt_log, rtiles);                                             \
+        break
+        switch (log2n) {
+            RLS_LAUNCH_DOPPLER(1); RLS_LAUNCH_DOPPLER(2); RLS_LAUNCH_DOPPLER(3); RLS_LAUNCH_DOPPLER(4);
+            RLS_LAUNCH_DOPPLER(5); RLS_LAUNCH_DOPPLER(6); RLS_LAUNCH_DOPPLER(7); RLS_LAUNCH_DOPPLER(8);
+            RLS_LAUNCH_DOPPLER(9); RLS_LAUNCH_DOPPLER(10); RLS_LAUNCH_DOPPLER(11); RLS_LAUNCH_DOPPLER(12);
+        }
+#undef RLS_LAUNCH_DOPPLER
     });
     RLS_HIP_CHECK(hipGetLastError());
     return 0;
