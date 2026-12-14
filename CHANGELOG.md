@@ -23,6 +23,7 @@ The full documentation for MIVisionX is available at [https://rocm.docs.amd.com/
 * Pipelining (OpenCL) - a node working on a queued graph parameter kept the buffer argument bound at verification time, so every execution after the first wrote the wrong reference. Queued references are now re-bound per execution, as delay slots already were, for images, arrays, matrices, LUTs, remaps, tensors, and the Canny stack
 * Pipelining - `vxScheduleGraph` in `VX_GRAPH_SCHEDULE_MODE_QUEUE_MANUAL` runs every complete set of enqueued references it finds, so one request could carry out the work a later request was made for, and that later request then reported an error for the queues it found empty. Each request now claims one of the executions performed, so a request whose work an earlier one already did is accepted, while a request the application enqueued nothing for is still reported as an error
 * Tests - `tests/openvx_api_tests/pipelining_api` covers the cross-target hand-off between two pipelined graphs and the one-execution-per-enqueued-set guarantee of `QUEUE_MANUAL`
+* `VX_NODE_ATTRIBUTE_AMD_CPU_NUM_THREADS` / `VX_GRAPH_ATTRIBUTE_AMD_CPU_NUM_THREADS` returned an uninitialized value unless the application set it, so CPU nodes that read it (`vx_rpp`, `vx_rls`) could start thousands of threads. The graph now starts at 0 (implementation default)
 
 ### Changed
 * README and sub-library documentation updated to explicitly state OpenVX **1.3.2** conformance throughout; spec links updated to the 1.3.2 URL

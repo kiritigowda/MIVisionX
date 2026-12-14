@@ -113,7 +113,8 @@ const char* cpu_isa_name(CpuIsa isa);
 
 // ---- CPU (host target). num_threads <= 0: default_cpu_threads(). ----
 // One thread per physical core the process may run on (Linux: from the affinity mask and the CPU
-// topology; elsewhere, or without topology information: the logical CPU count).
+// topology; elsewhere, or without topology information: the logical CPU count). Larger requests
+// are capped at the logical CPU count.
 int default_cpu_threads();
 void doppler_fft_cpu(const void* in, void* out, int chirps, int rx, int ranges, const float* window,
                      int num_threads, IoTypes io = {});

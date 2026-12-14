@@ -489,7 +489,12 @@ int default_threads() {
     return n;
 }
 
-int resolve_threads(int num_threads) { return num_threads > 0 ? num_threads : default_threads(); }
+// Requests above the logical CPU count are capped: the pool keeps its threads for the life of the
+// process, and more threads than CPUs only adds switching.
+int resolve_threads(int num_threads) {
+    static const int logical = (int)std::max(1u, std::thread::hardware_concurrency());
+    return num_threads > 0 ? std::min(num_threads, logical) : default_threads();
+}
 
 void parallel_run(int num_threads, int total, void (*fn)(void* ctx, int i), void* ctx) {
     if (total > 0) pool().run(resolve_threads(num_threads), total, fn, ctx);
