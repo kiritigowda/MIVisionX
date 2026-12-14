@@ -1233,7 +1233,7 @@ void CVxEngine::MeasureFrame(int frameNumber, int status, std::vector<vx_graph>&
 		if (m_verbose) {
 			AgoGraphPerfInternalInfo iperf = { 0 };
 			ERROR_CHECK(vxQueryGraph(graphList[0], VX_GRAPH_ATTRIBUTE_AMD_PERFORMANCE_INTERNAL_LAST, &iperf, sizeof(iperf)));
-			printf(",%6.2f,%6.2f,%6.2f,%6.2f,%6.2f,%6.2f,%6.2f",
+			printf(",%7.3f,%6.2f,%6.2f,%6.2f,%6.2f,%6.2f,%6.2f",
 				NANO2MILLISECONDS(perf.tmp),
 				NANO2MILLISECONDS(perf.avg),
 				NANO2MILLISECONDS(perf.min),
