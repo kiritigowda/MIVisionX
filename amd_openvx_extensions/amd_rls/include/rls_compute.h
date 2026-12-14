@@ -111,7 +111,10 @@ CpuIsa cpu_isa();
 bool set_cpu_isa(CpuIsa isa);  // false if this CPU or build does not support it
 const char* cpu_isa_name(CpuIsa isa);
 
-// ---- CPU (host target). num_threads <= 0: hardware concurrency. ----
+// ---- CPU (host target). num_threads <= 0: default_cpu_threads(). ----
+// One thread per physical core the process may run on (Linux: from the affinity mask and the CPU
+// topology; elsewhere, or without topology information: the logical CPU count).
+int default_cpu_threads();
 void doppler_fft_cpu(const void* in, void* out, int chirps, int rx, int ranges, const float* window,
                      int num_threads, IoTypes io = {});
 void ddma_map_cpu(const void* in, void* out, const Shape& s, const int16_t* lut, int h, int num_threads,

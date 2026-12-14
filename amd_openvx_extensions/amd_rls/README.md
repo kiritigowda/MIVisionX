@@ -127,8 +127,9 @@ radar (1024 chirps, 512 range bins, 4 x 64 array) over five velocity hypotheses:
 The target follows the OpenVX context affinity, in the same way as `vx_rpp`:
 
 * **CPU** (default). Kernels read host buffers and run multithreaded on a persistent thread
-  pool. The thread count is set by `VX_NODE_ATTRIBUTE_AMD_CPU_NUM_THREADS`; the default is all
-  hardware threads. The FFTs run several transforms side by side in SIMD lanes, using the widest
+  pool. The thread count is set by `VX_NODE_ATTRIBUTE_AMD_CPU_NUM_THREADS`; the default is one
+  thread per physical core the process may run on (SMT siblings share the FFT units and the
+  cache, so a second thread per core is slower). The FFTs run several transforms side by side in SIMD lanes, using the widest
   instruction set the CPU supports (AVX-512, AVX2, or the baseline SSE2 build), selected at run
   time. The AVX-512 and AVX2 paths convert fp16 with the F16C instructions; the others convert in
   software. `RLS_CPU_ISA=scalar|baseline|avx2|avx512` selects another path. Every path gives
@@ -190,13 +191,15 @@ runvx -affinity:GPU -dump-profile file tests/vx_rls_tests/gdf/test_vx_rls.gdf
 
 `amd_rls` is built as part of the top-level MIVisionX CMake build. The HIP kernels are compiled
 for `GPU_TARGETS` when the backend is `HIP`; otherwise only the CPU path is built.
-`-DRLS_BUILD_TESTS=ON` adds three test programs:
+`-DRLS_BUILD_TESTS=ON` adds these test and performance programs:
 
 | Program | What it checks |
 |---------|----------------|
 | `rls_compute_test` | CPU kernels against a double-precision DFT model over several array configurations; chain == fused == multithreaded; every SIMD path bit-identical to the scalar reference for all 16 int16 / fp16 / int32 / float32 type combinations; input and output type conversions; float32, int32 and fp16 accuracy; shape and map validation |
 | `rls_test_vx [cpu\|gpu]` | Loads the module through OpenVX and runs a graph with virtual intermediates (chain and fused, window, custom map, negative hypothesis), then with fp16 tensors and with float32 / int32 tensors; every output must equal the CPU compute API exactly, on either affinity. Also checks validator rejections and load / unload / reload |
 | `rls_bench` | Per-kernel latency on the CPU or HIP with device-resident buffers. HIP results are compared with the CPU |
+| `rls_accuracy` | Every kernel and type combination against exact double-precision results on a synthetic scene or a raw int16 cube (`--input=raw.bin`): integer outputs equal the rounded exact value except at .5 ties, float outputs within rounding error, beam peaks in the same cell. HIP must equal the CPU bit for bit. `--golden=<prefix>` also compares the int16 pipeline with reference files `<prefix>_doppler.bin`, `_bf.bin`, `_bf1d.bin` |
+| `rls_frame_bench` | Frame-level performance: GPU time per operation and type, host <-> device copies, single-frame latency, a pipelined upload / compute / download frame rate (and how many sensors one GPU serves at 20 / 30 frames/s), and the CPU frame time timed as a frame sequence |
 
 ```shell
 cmake .. -DBACKEND=HIP -DRLS_BUILD_TESTS=ON
@@ -205,6 +208,8 @@ make -j$(nproc)
 LD_LIBRARY_PATH=$PWD/lib ./bin/rls_test_vx gpu
 ./bin/rls_bench fused hip 1 100     # <doppler|map|beamform|fused> <cpu|hip> [mode] [frames] [workers] [N RX TX R E]
 ./bin/rls_bench fused hip --io=f32:f32   # input:output types: i16, f16, i32 or f32 (default i16:i16)
+./bin/rls_accuracy                  # [--shape=N,RX,TX,R,E] [--h=H] [--input=raw.bin] [--golden=prefix]
+./bin/rls_frame_bench               # [--shape=N,RX,TX,R,E] [--frames=F]
 ```
 
 The GDF tests in [tests/vx_rls_tests](../../tests/vx_rls_tests/README.md) run under CTest as

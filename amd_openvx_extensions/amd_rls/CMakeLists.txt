@@ -112,6 +112,13 @@ if(RLS_BUILD_TESTS AND NOT WIN32)
     target_compile_definitions(rls_bench PRIVATE ENABLE_HIP=${RLS_ENABLE_HIP})
     target_link_libraries(rls_bench PRIVATE rls_compute)
 
+    # Accuracy against exact (double precision) results, and frame-level performance
+    foreach(tool rls_accuracy rls_frame_bench)
+        add_executable(${tool} apps/${tool}.cpp)
+        target_compile_definitions(${tool} PRIVATE ENABLE_HIP=${RLS_ENABLE_HIP})
+        target_link_libraries(${tool} PRIVATE rls_compute)
+    endforeach()
+
     # OpenVX test: loads libvx_rls through vxLoadKernels (needs build/lib on LD_LIBRARY_PATH)
     add_executable(rls_test_vx tests/test_vx_rls.cpp)
     target_compile_definitions(rls_test_vx PRIVATE ENABLE_HIP=${RLS_ENABLE_HIP})
