@@ -20,6 +20,7 @@ runvx -affinity:GPU -dump-profile file tests/vx_rls_tests/gdf/test_vx_rls.gdf   
 runvx -dump-profile file tests/vx_rls_tests/gdf/test_vx_rls_azimuth.gdf
 runvx -dump-profile file tests/vx_rls_tests/gdf/test_vx_rls_fp16.gdf
 runvx -dump-profile file tests/vx_rls_tests/gdf/test_vx_rls_fp32.gdf
+runvx -root:tests/vx_rls_tests file tests/vx_rls_tests/gdf/test_vx_rls_golden.gdf   # compares with golden data
 ```
 
 | GDF | Graph |
@@ -28,8 +29,9 @@ runvx -dump-profile file tests/vx_rls_tests/gdf/test_vx_rls_fp32.gdf
 | `test_vx_rls_azimuth.gdf` | 4 TX x 8 RX, 2 x 16 array, azimuth-only fused beamforming, negative hypothesis, no window |
 | `test_vx_rls_fp16.gdf` | The `test_vx_rls.gdf` graph with `FLOAT16` cubes: fp16 input, fp16 virtual intermediates and fp16 beams; the fused node writes `INT16` beams from the fp16 Doppler cube |
 | `test_vx_rls_fp32.gdf` | The same graph with `FLOAT32` input and Doppler cube, an `INT32` virtual array and `FLOAT32` beams; the fused node writes `INT32` beams |
+| `test_vx_rls_golden.gdf` | Reads a synthetic radar cube from [inputs](inputs/README.md) and compares the Doppler cube, the chain and fused azimuth + elevation beams and the fused azimuth beams with the golden data, exactly (`INT16`, max error 0). `-root` must point at `tests/vx_rls_tests` (the GDF uses `~/inputs/...`) |
 
-Numerical checks (against a double-precision DFT model and reference golden data) are in the
+Further numerical checks (against a double-precision DFT model and the full-size golden data) are in the
 extension's C++ tests, built with `-DRLS_BUILD_TESTS=ON`; see `amd_openvx_extensions/amd_rls/README.md`.
 
 ## Performance GDFs

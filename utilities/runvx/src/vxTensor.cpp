@@ -613,7 +613,7 @@ int CVxParamTensor::CompareFrame(int frameNumber)
 				for (vx_size d1 = 0; d1 < m_dims[1]; d1++) {
 					vx_size roffset = m_stride[3] * d3 + m_stride[2] * d2 + m_stride[1] * d1;
 					vx_size doffset = stride[3] * d3 + stride[2] * d2 + stride[1] * d1;
-					if (memcpy(((vx_uint8 *)ptr) + doffset, m_data + roffset, stride[0] * m_dims[0])) {
+					if (memcmp(((vx_uint8 *)ptr) + doffset, m_data + roffset, stride[0] * m_dims[0])) {
 						mismatchDetected = true;
 						break;
 					}
