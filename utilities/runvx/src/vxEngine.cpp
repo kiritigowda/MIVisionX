@@ -73,6 +73,7 @@ CVxEngine::CVxEngine()
 	m_frameCountSpecified = false;
 	m_frameStart = 0;
 	m_frameEnd = 0;
+	m_warmupFrames = -1;
 	m_waitKeyDelayInMilliSeconds = 1; // default is 1ms
 	m_disableCompare = false;
 	m_numGraphProcessed = 0;
@@ -403,35 +404,43 @@ int CVxEngine::ProcessGraph(std::vector<const char *> * graphNameList, size_t be
 			else break;
 		}
 		// execute graph for current frame
+		// Any status other than VX_SUCCESS is a failed frame, including
+		// VX_ERROR_GRAPH_ABANDONED: per the OpenVX spec it means the graph was
+		// stopped by an error or an abandoning callback, so the outputs are not
+		// valid. It used to be accepted as a benign stop, which left the process
+		// exit status at 0 even though the CSV summary line already said FAIL.
 		if (graphObjList.size() < 2 && !m_enableScheduleGraph) {
 			status = vxProcessGraph(graphObjList[0]);
-			if (status != VX_SUCCESS && status != VX_ERROR_GRAPH_ABANDONED)
-				ReportError("ERROR: vxScheduleGraph(%s) failed (%d:%s)\n", !graphNameList ? "" : (*graphNameList)[beginIndex], status, ovxEnum2Name(status));
+			if (status != VX_SUCCESS)
+				ReportError("ERROR: vxProcessGraph(%s) failed (%d:%s)\n", !graphNameList ? "" : (*graphNameList)[beginIndex], status, ovxEnum2Name(status));
 		}
 		else {
-			// schedule all graph
-			for (size_t i = 0; i < graphObjList.size(); i++) {
-				status = vxScheduleGraph(graphObjList[i]);
-				if (status)
-					ReportError("ERROR: vxScheduleGraph(%s) failed (%d:%s)\n", !graphNameList ? "" : (*graphNameList)[beginIndex+i], status, ovxEnum2Name(status));
+			// schedule all graphs; stop at the first graph that cannot be scheduled
+			size_t numScheduled = 0;
+			vx_status scheduleFailure = VX_SUCCESS;
+			for (; numScheduled < graphObjList.size(); numScheduled++) {
+				scheduleFailure = vxScheduleGraph(graphObjList[numScheduled]);
+				if (scheduleFailure != VX_SUCCESS)
+					break;
 			}
-			// wait for all graphs to complete
-			bool abandoned = false;
-			for (size_t i = 0; i < graphObjList.size(); i++) {
+			// wait for every graph that was scheduled. A failure (of scheduling or
+			// of a graph) is remembered rather than reported at once, so that every
+			// scheduled graph is drained before the error is thrown: a shell session
+			// resumes accepting commands after the throw, and those commands must
+			// not touch data that a still-running graph is working on.
+			vx_status firstFailure = VX_SUCCESS;
+			size_t firstFailureIndex = 0;
+			for (size_t i = 0; i < numScheduled; i++) {
 				status = vxWaitGraph(graphObjList[i]);
-				if (status == VX_ERROR_GRAPH_ABANDONED)
-					abandoned = true;
-				else if (status)
-					ReportError("ERROR: vxScheduleGraph(%s) failed (%d:%s)\n", !graphNameList ? "" : (*graphNameList)[beginIndex + i], status, ovxEnum2Name(status));
+				if (status && firstFailure == VX_SUCCESS) {
+					firstFailure = status;
+					firstFailureIndex = i;
+				}
 			}
-			if (abandoned)
-				status = VX_ERROR_GRAPH_ABANDONED;
-		}
-		if (status == VX_ERROR_GRAPH_ABANDONED) {
-#if _DEBUG
-			printf("WARNING: graph aborted with VX_ERROR_GRAPH_ABANDONED\n");
-#endif
-			break; // don't report graph abandoned as an error
+			if (scheduleFailure != VX_SUCCESS)
+				ReportError("ERROR: vxScheduleGraph(%s) failed (%d:%s)\n", !graphNameList ? "" : (*graphNameList)[beginIndex + numScheduled], scheduleFailure, ovxEnum2Name(scheduleFailure));
+			if (firstFailure != VX_SUCCESS)
+				ReportError("ERROR: vxWaitGraph(%s) failed (%d:%s)\n", !graphNameList ? "" : (*graphNameList)[beginIndex + firstFailureIndex], firstFailure, ovxEnum2Name(firstFailure));
 		}
 		if (status < 0) throw - 1;
 		// get frame level performance measurements
@@ -1142,6 +1151,10 @@ int CVxEngine::BuildAndProcessGraph(int level, char * graphScript, bool importMo
 int CVxEngine::Shell(int level, FILE * fp)
 {
 	char line[4096];
+	// A failed command does not end the shell, so that an interactive session
+	// can carry on, but it is remembered so that the process exit status still
+	// reports the failure once the shell ends (on 'exit' or end of input).
+	int shellStatus = 0;
 	if (!fp) { printf("%% "); fflush(stdout); }
 	while (fgets(line, sizeof(line) - 1, fp ? fp : stdin) != nullptr) {
 		strcpy(line, RemoveWhiteSpacesAndComment(line));
@@ -1152,15 +1165,20 @@ int CVxEngine::Shell(int level, FILE * fp)
 		catch (int code) {
 			if (code >= 0)
 				throw code;
+			shellStatus = code;
 		}
 		fflush(stdout);
-		if (status == BUILD_GRAPH_FAILURE)
-			return -1;
+		if (status == BUILD_GRAPH_FAILURE) {
+			// A nested shell (or an included GDF that ran one) ended after a
+			// failure. Remember it like a failed command and keep going, so that
+			// leaving a failed nested session does not also end this one.
+			shellStatus = -1;
+		}
 		else if (status == BUILD_GRAPH_EXIT)
-			return 0;
+			return shellStatus;
 		if (!fp) { printf("%% "); fflush(stdout); }
 	}
-	return 0;
+	return shellStatus;
 }
 
 int CVxEngine::SyncFrame(int frameNumber)
@@ -1211,6 +1229,11 @@ void CVxEngine::SetFrameCountOptions(bool enableMultiFrameProcessing, bool frame
 	m_frameCountSpecified = frameCountSpecified;
 	m_frameStart = frameStart;
 	m_frameEnd = frameEnd;
+}
+
+void CVxEngine::SetWarmupFrames(int warmupFrames)
+{
+	m_warmupFrames = warmupFrames;
 }
 
 void CVxEngine::SetConfigOptions(bool verbose, bool discardCompareErrors, bool enableDumpProfile, bool enableDumpGDF, int waitKeyDelayInMilliSeconds)
@@ -1268,6 +1291,28 @@ float CVxEngine::GetMedianRunTime()
 
 void CVxEngine::PerformanceStatistics(int status, std::vector<vx_graph>& graphList)
 {
+	if (m_warmupFrames >= 0) {
+		// graph times of the frames after the warm-up frames (one entry per graph per frame)
+		size_t skip = (size_t)m_warmupFrames * (graphList.size() < 2 ? 1 : graphList.size());
+		std::vector<float> t;
+		if (m_timeMeasurements.size() > skip)
+			t.assign(m_timeMeasurements.begin() + skip, m_timeMeasurements.end());
+		if (t.empty())
+			printf("> graph time after %d warm-up frame(s): no frames measured\n", m_warmupFrames);
+		else {
+			double sum = 0;
+			for (float v : t) sum += v;
+			sort(t.begin(), t.end());
+			// percentile: nearest rank, the ceil(p/100 * n)-th smallest sample, in integer arithmetic so
+			// that p * n landing on an integer is not pushed up a rank by rounding (0.95 * 20 = 19);
+			// median: average of the two middle samples for an even count, as in GetMedianRunTime()
+			const size_t n = t.size();
+			auto percentile = [&](size_t p) { size_t rank = (p * n + 99) / 100; return t[rank > 0 ? rank - 1 : 0]; };
+			const float median = (t[(n - 1) >> 1] + t[n >> 1]) * 0.5f;
+			printf("> graph time after %d warm-up frame(s): count %d, mean %.3f, min %.3f, median %.3f, p95 %.3f, p99 %.3f, max %.3f ms\n",
+				m_warmupFrames, (int)n, sum / n, t.front(), median, percentile(95), percentile(99), t.back());
+		}
+	}
 	if (graphList.size() < 2) {
 		printf("csv,OVERALL,  %s,", (status >= 0 ? "PASS" : "FAIL"));
 		vx_perf_t perf = { 0 };
@@ -1547,6 +1592,10 @@ void PrintHelpGDF(const char * command)
 		"          specify tolerance: err{<x>;<y>}\n"
 		"      - scalar objects support the option:\n"
 		"          specify that file specifies inclusive range of valid values: range\n"
+		"      - tensor objects compare exactly by default, and support the options\n"
+		"        (INT16, FLOAT16 and FLOAT32 tensors; either or both):\n"
+		"          specify largest absolute difference allowed: maxerr=<value>\n"
+		"          specify largest mean squared difference allowed: avgerr=<value>\n"
 		"\n"
 		);
 	if (strstr("view", command)) printf(
