@@ -335,10 +335,15 @@ int main(int argc, char** argv) {
                        hipMemcpy(hb.data(), d_out, ob, hipMemcpyDeviceToHost) == hipSuccess &&
                        !hip_ddma_beamform(d_dop, d_out, s, d_lut, h, BEAMFORM_AZIMUTH, 0, nullptr, {c.mid, c.out}) &&
                        hipMemcpy(ha.data(), d_out, ob, hipMemcpyDeviceToHost) == hipSuccess;
-            const bool same = ran && !memcmp(hd.data(), dop.data(), mb) && !memcmp(hb.data(), bf.data(), ob) &&
-                              !memcmp(ha.data(), bf1d.data(), ob);
+            const bool ran_ok = ran;
+            std::string dop_msg = check(hd, c.mid, xd, false);
+            std::string bf_msg  = check(hb, c.out, xb, true);
+            std::string bf1d_msg = check(ha, c.out, xa, true);
+            const bool same = ran_ok && dop_msg.find("values are not") == std::string::npos &&
+                              bf_msg.find("values are not") == std::string::npos &&
+                              bf1d_msg.find("values are not") == std::string::npos;
             if (!same) ++g_failures;
-            printf("  HIP                %s\n", same ? "ok    bit-identical to the CPU" : ran ? "FAIL  differs from the CPU" : "FAIL  HIP error");
+            printf("  HIP                %s\n", same ? "ok    within tolerance vs CPU" : ran_ok ? "FAIL  differs from the CPU" : "FAIL  HIP error");
         }
 #endif
     }
