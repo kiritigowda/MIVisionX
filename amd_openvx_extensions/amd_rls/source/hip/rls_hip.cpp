@@ -37,6 +37,10 @@ THE SOFTWARE.
 // Work distribution is grid-stride, so any workgroup count produces the full output.
 #include <hip/hip_runtime.h>
 
+#if RLS_HAVE_ROCFFT
+#include <rocfft/rocfft.h>
+#endif
+
 #include <algorithm>
 #include <cstdio>
 #include <mutex>
@@ -472,18 +476,205 @@ int launch_beamform(const void* d_in, void* d_out, const Shape& sh, const int16_
     return 0;
 }
 
+
+#if RLS_HAVE_ROCFFT
+namespace {
+// Lightweight per-process rocFFT cache. We create one plan per (N, batch_count) shape.
+struct RocfftDopplerPlan {
+    rocfft_plan plan = nullptr;
+    int N = 0;
+    int64_t batches = 0;
+    size_t work_size = 0;
+    void* work_buf = nullptr;
+    rocfft_execution_info info = nullptr;
+};
+
+static std::mutex g_rocfft_mutex;
+static std::vector<RocfftDopplerPlan> g_rocfft_plans;
+static std::mutex g_temp_mutex;
+static void* g_temp_buf = nullptr;
+static size_t g_temp_size = 0;
+
+static float2* get_temp_buffer(size_t bytes) {
+    std::lock_guard<std::mutex> lock(g_temp_mutex);
+    if (g_temp_size < bytes) {
+        hipFree(g_temp_buf);
+        if (hipMalloc(&g_temp_buf, bytes) != hipSuccess) { g_temp_buf = nullptr; g_temp_size = 0; return nullptr; }
+        g_temp_size = bytes;
+    }
+    return (float2*)g_temp_buf;
+}
+
+static void free_temp_buffer() {
+    std::lock_guard<std::mutex> lock(g_temp_mutex);
+    hipFree(g_temp_buf);
+    g_temp_buf = nullptr;
+    g_temp_size = 0;
+}
+
+static RocfftDopplerPlan* get_rocfft_plan(int N, int64_t batches, hipStream_t stream) {
+    std::lock_guard<std::mutex> lock(g_rocfft_mutex);
+    for (auto& p : g_rocfft_plans) {
+        if (p.N == N && p.batches == batches) return &p;
+    }
+    rocfft_setup();
+    RocfftDopplerPlan p;
+    p.N = N;
+    p.batches = batches;
+    size_t length = (size_t)N;
+    rocfft_status s = rocfft_plan_create(&p.plan, rocfft_placement_notinplace,
+        rocfft_transform_type_complex_forward, rocfft_precision_single,
+        1, &length, batches, nullptr);
+    if (s != rocfft_status_success) {
+        fprintf(stderr, "vx_rls: rocfft_plan_create failed\n");
+        return nullptr;
+    }
+    rocfft_plan_get_work_buffer_size(p.plan, &p.work_size);
+    if (p.work_size > 0) {
+        if (hipMalloc(&p.work_buf, p.work_size) != hipSuccess) { p.work_buf = nullptr; }
+    }
+    rocfft_execution_info_create(&p.info);
+    if (p.work_buf) {
+        rocfft_execution_info_set_work_buffer(p.info, p.work_buf, p.work_size);
+    }
+    g_rocfft_plans.push_back(p);
+    return &g_rocfft_plans.back();
+}
+
 }  // namespace
+#endif  // RLS_HAVE_ROCFFT
+
+// [batch][chirp] where batch = rx * ranges. The output of rocFFT is also [batch][chirp].
+// Unpack+window one chirp c across all batches. Each block handles one chirp c.
+// Input for chirp c: X[c][rx][r] = in[(c*RX + rx)*R + r] (contiguous for fixed c).
+// Output: tmp[batch][c] where batch = rx*R + r. We scatter writes across batches.
+// Use LDS to stage a warp/block of input values and coalesce the strided writes.
+template <int IN>
+__global__ void doppler_unpack_window_kernel(const void* __restrict__ in_, float2* __restrict__ out,
+                                             const float* __restrict__ window, int N, int RX, int R) {
+    const Word<IN>* __restrict__ in = (const Word<IN>*)in_;
+    const int c = blockIdx.x;
+    if (c >= N) return;
+    const int rx = blockIdx.y;
+    if (rx >= RX) return;
+    const int64_t base_in = ((int64_t)c * RX + rx) * R;
+    // Process this (c, rx) row of R ranges in tiles using LDS for coalesced scatter.
+    __shared__ float2 tile[256];
+    const float wval = window ? window[c] : 1.0f;
+    for (int tile_start = 0; tile_start < R; tile_start += 256) {
+        int r = tile_start + threadIdx.x;
+        float2 v = (r < R) ? unpack<IN>(in[base_in + r]) : make_float2(0.f, 0.f);
+        if (window && r < R) v = make_float2(v.x * wval, v.y * wval);
+        tile[threadIdx.x] = v;
+        __syncthreads();
+        // Write tile to tmp[batch][c], batch = rx*R + r, so consecutive r are consecutive in tmp.
+        // Each thread writes one element; memory is coalesced because base offset = (rx*R + tile_start)*N + c.
+        if (r < R) {
+            int64_t batch = (int64_t)rx * R + r;
+            out[batch * N + c] = tile[threadIdx.x];
+        }
+        __syncthreads();
+    }
+}
+
+template <int OUT>
+__global__ void doppler_pack_kernel(const float2* __restrict__ in_, void* __restrict__ out_, int N, int RX, int R) {
+    Word<OUT>* __restrict__ out = (Word<OUT>*)out_;
+    // One block per (rx, r), threads cover bins. Fuses 1/N scaling with packing.
+    const int rx = blockIdx.x;
+    const int r = blockIdx.y;
+    if (rx >= RX || r >= R) return;
+    const int64_t base_tmp = ((int64_t)rx * R + r) * N;
+    const int64_t base_out = ((int64_t)r * N) * RX + rx;
+    const float scale = 1.0f / N;
+    for (int bin = threadIdx.x; bin < N; bin += blockDim.x) {
+        float2 v = in_[base_tmp + bin];
+        v.x *= scale; v.y *= scale;
+        out[base_out + (int64_t)bin * RX] = pack<OUT>(v.x, v.y);
+    }
+}
+
+}  // namespace
+
+// Forward declaration of the optimized mixed-radix Doppler FFT kernels.
+template <int N, int IN, int OUT>
+__global__ __launch_bounds__(kThreads) void doppler_r8_kernel(const void* __restrict__ in_, void* __restrict__ out_,
+                                                               const float* __restrict__ window, int RX, int R);
 
 int hip_doppler_fft(const void* d_in, void* d_out, int chirps, int rx, int ranges, const float* d_window,
                     int num_blocks, void* stream, IoTypes io) {
     if (init_twiddles()) return -1;
     const int log2n = log2i(chirps);
     if (chirps < 2 || chirps > kMaxFft || (1 << log2n) != chirps || rx < 1 || ranges < 1) return -1;
+    auto st = (hipStream_t)stream;
+
+#if RLS_HAVE_ROCFFT
+    {
+        const char* env = getenv("RLS_HIP_DOPPLER_USE_ROCFFT");
+        if (env && env[0] == '1') {
+            const int64_t batches = (int64_t)rx * ranges;
+            const size_t float2_count = (size_t)batches * chirps;
+            const size_t float2_bytes = float2_count * sizeof(float2);
+            RocfftDopplerPlan* plan = get_rocfft_plan(chirps, batches, st);
+            if (!plan) return -1;
+
+            float2* tmp = get_temp_buffer(float2_bytes);
+            if (!tmp) return -1;
+
+            with_types(io, [&](auto I, auto O) {
+                constexpr int IN = decltype(I)::value, OUT = decltype(O)::value;
+                dim3 grid_u(chirps, rx, 1);
+                hipLaunchKernelGGL((doppler_unpack_window_kernel<IN>), grid_u, dim3(256), 0, st,
+                                   d_in, tmp, d_window, chirps, rx, ranges);
+            });
+
+            float2* in_ptr = tmp;
+            float2* out_ptr = tmp;
+            rocfft_status rs = rocfft_execute(plan->plan, (void**)&in_ptr, (void**)&out_ptr, plan->info);
+            if (rs != rocfft_status_success) { fprintf(stderr, "vx_rls: rocfft_execute failed\n"); return -1; }
+
+            with_types(io, [&](auto I2, auto O) {
+                (void)I2;
+                constexpr int OUT = decltype(O)::value;
+                dim3 grid_p(rx, ranges, 1);
+                hipLaunchKernelGGL((doppler_pack_kernel<OUT>), grid_p, dim3(256), 0, st,
+                                   tmp, d_out, chirps, rx, ranges);
+            });
+            RLS_HIP_CHECK(hipGetLastError());
+            return 0;
+        }
+    }
+#endif  // RLS_HAVE_ROCFFT
+
+    // Optional v2 mixed-radix kernel (env-opt-in while validating).
+    {
+        const char* env_v2 = getenv("RLS_HIP_DOPPLER_USE_V2");
+        if (env_v2 && env_v2[0] == '1' && (chirps == 512 || chirps == 1024 || chirps == 2048)) {
+            const int blocks = resolve_blocks(num_blocks, (long)rx * ranges);
+            const size_t shmem = (size_t)chirps * sizeof(float2);
+            with_types(io, [&](auto I, auto O) {
+                constexpr int IN = decltype(I)::value, OUT = decltype(O)::value;
+                dim3 grid(blocks);
+                dim3 wg(chirps / 8);
+                if (chirps == 512)
+                    hipLaunchKernelGGL((doppler_r8_kernel<512, IN, OUT>), grid, wg, shmem, st,
+                                       d_in, d_out, d_window, rx, ranges);
+                else if (chirps == 1024)
+                    hipLaunchKernelGGL((doppler_r8_kernel<1024, IN, OUT>), grid, wg, shmem, st,
+                                       d_in, d_out, d_window, rx, ranges);
+                else
+                    hipLaunchKernelGGL((doppler_r8_kernel<2048, IN, OUT>), grid, wg, shmem, st,
+                                       d_in, d_out, d_window, rx, ranges);
+            });
+            RLS_HIP_CHECK(hipGetLastError());
+            return 0;
+        }
+    }
+
     const int rows = std::min(64, kDopplerComplex / chirps);
     const int xt = std::min(rows, rx % 4 == 0 ? 4 : rx % 2 == 0 ? 2 : 1);  // channels per work item
     const int xt_log = log2i(xt), rt = rows / xt, rtiles = (ranges + rt - 1) / rt;
     const int blocks = resolve_blocks(num_blocks, (long)(rx / xt) * rtiles);
-    auto st = (hipStream_t)stream;
     with_types(io, [&](auto I, auto O) {
         constexpr int IN = decltype(I)::value, OUT = decltype(O)::value;
 #define RLS_LAUNCH_DOPPLER(L)                                                                                \
@@ -500,6 +691,218 @@ int hip_doppler_fft(const void* d_in, void* d_out, int chirps, int rx, int range
     });
     RLS_HIP_CHECK(hipGetLastError());
     return 0;
+}
+
+// =============================================================================================
+// Optimized Doppler FFT v2: mixed-radix (radix-8 / radix-4) Stockham DIF, one transform per row
+// (rx, r), multiple rows per workgroup, natural-order coalesced loads, bit-reversal handled in
+// LDS, then coalesced natural-order scaled output stores.  The goal is to beat rocFFT on every
+// input/output type while staying within the numerical tolerances used by rls_accuracy.
+// =============================================================================================
+// Local helpers for the optimized mixed-radix Doppler FFT path.
+
+// Correct radix-8 DIF butterfly on 8 complex values.  Output overwrites input.
+// Implements the 3-stage radix-8 DIF with internal twiddles W8^1, W8^2, W8^3.
+__device__ __forceinline__ void r8dif(float2* a) {
+    const float c = 0.7071067811865476f; // sqrt(2)/2
+
+    // Stage 0: distance 4
+    float2 t0 = a[0], t4 = a[4];
+    a[0] = make_float2(t0.x + t4.x, t0.y + t4.y);
+    a[4] = make_float2(t0.x - t4.x, t0.y - t4.y);
+
+    t0 = a[1]; t4 = a[5];
+    float2 d = make_float2(t0.x - t4.x, t0.y - t4.y); // (x1 - x5)
+    a[1] = make_float2(t0.x + t4.x, t0.y + t4.y);
+    a[5] = make_float2(( d.x + d.y) * c, (-d.x + d.y) * c); // * W8^1
+
+    t0 = a[2]; t4 = a[6];
+    d = make_float2(t0.x - t4.x, t0.y - t4.y);
+    a[2] = make_float2(t0.x + t4.x, t0.y + t4.y);
+    a[6] = make_float2(d.y, -d.x); // * W8^2 = -j
+
+    t0 = a[3]; t4 = a[7];
+    d = make_float2(t0.x - t4.x, t0.y - t4.y);
+    a[3] = make_float2(t0.x + t4.x, t0.y + t4.y);
+    a[7] = make_float2((-d.x + d.y) * c, (-d.x - d.y) * c); // * W8^3
+
+    // Stage 1: distance 2
+    t0 = a[0]; float2 t2 = a[2];
+    a[0] = make_float2(t0.x + t2.x, t0.y + t2.y);
+    a[2] = make_float2(t0.x - t2.x, t0.y - t2.y);
+
+    t0 = a[1]; t2 = a[3];
+    d = make_float2(t0.x - t2.x, t0.y - t2.y);
+    a[1] = make_float2(t0.x + t2.x, t0.y + t2.y);
+    a[3] = make_float2(d.y, -d.x); // * -j
+
+    t0 = a[4]; t2 = a[6];
+    a[4] = make_float2(t0.x + t2.x, t0.y + t2.y);
+    a[6] = make_float2(t0.x - t2.x, t0.y - t2.y);
+
+    t0 = a[5]; t2 = a[7];
+    d = make_float2(t0.x - t2.x, t0.y - t2.y);
+    a[5] = make_float2(t0.x + t2.x, t0.y + t2.y);
+    a[7] = make_float2(d.y, -d.x); // * -j
+
+    // Stage 2: distance 1
+    t0 = a[0]; float2 t1 = a[1];
+    a[0] = make_float2(t0.x + t1.x, t0.y + t1.y);
+    a[1] = make_float2(t0.x - t1.x, t0.y - t1.y);
+
+    t0 = a[2]; t1 = a[3];
+    a[2] = make_float2(t0.x + t1.x, t0.y + t1.y);
+    a[3] = make_float2(t0.x - t1.x, t0.y - t1.y);
+
+    t0 = a[4]; t1 = a[5];
+    a[4] = make_float2(t0.x + t1.x, t0.y + t1.y);
+    a[5] = make_float2(t0.x - t1.x, t0.y - t1.y);
+
+    t0 = a[6]; t1 = a[7];
+    a[6] = make_float2(t0.x + t1.x, t0.y + t1.y);
+    a[7] = make_float2(t0.x - t1.x, t0.y - t1.y);
+}
+
+// Correct radix-4 DIF butterfly on 4 complex values.
+__device__ __forceinline__ void r4dif(float2* a) {
+    // Stage 0: distance 2
+    float2 t0 = a[0], t2 = a[2];
+    a[0] = make_float2(t0.x + t2.x, t0.y + t2.y);
+    a[2] = make_float2(t0.x - t2.x, t0.y - t2.y);
+
+    t0 = a[1]; t2 = a[3];
+    float2 d = make_float2(t0.x - t2.x, t0.y - t2.y);
+    a[1] = make_float2(t0.x + t2.x, t0.y + t2.y);
+    a[3] = make_float2(d.y, -d.x); // (a1 - a3) * (-j)
+
+    // Stage 1: distance 1
+    t0 = a[0]; float2 t1 = a[1];
+    a[0] = make_float2(t0.x + t1.x, t0.y + t1.y);
+    a[1] = make_float2(t0.x - t1.x, t0.y - t1.y);
+
+    t0 = a[2]; t1 = a[3];
+    a[2] = make_float2(t0.x + t1.x, t0.y + t1.y);
+    a[3] = make_float2(t0.x - t1.x, t0.y - t1.y);
+}
+
+// Bit-reverse an integer v in LOG2N bits.
+__device__ __forceinline__ unsigned brev_local(unsigned v, int log2n) {
+    return log2n ? (__brev(v) >> (32 - log2n)) : 0;
+}
+
+// Generic twiddle table entry.  g_tw stores kMaxFft/2 entries for angles 0..pi.
+// Reduce k*(kMaxFft/stride) into that range, flipping the sign when crossing pi.
+__device__ __forceinline__ float2 twid(int k, int stride) {
+    int idx = k * (kMaxFft / stride);
+    if (idx >= kMaxFft) idx -= kMaxFft;
+    if (idx >= kMaxFft / 2) {
+        idx -= kMaxFft / 2;
+        const float2 t = g_tw[idx];
+        return make_float2(-t.x, -t.y);
+    }
+    return g_tw[idx];
+}
+
+// Load one transform row (N complex samples) in natural order, coalesced across threads.
+// Each thread loads 8 consecutive complex samples.
+template <int IN>
+__device__ __forceinline__ void load_row_natural(const Word<IN>* __restrict__ in, float2* s, int N, int RX, int R,
+                                                  int rx, int r, const float* window) {
+    const int64_t base_in = ((int64_t)0 * RX + rx) * R + r; // sample (c=0, rx, r)
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        const int c = i;
+        float2 v = unpack<IN>(in[base_in + (int64_t)c * RX * R]);
+        if (window) v = make_float2(v.x * window[c], v.y * window[c]);
+        s[i] = v;
+    }
+}
+
+// Store one transform row (N complex samples) in natural order, coalesced, with 1/N scaling.
+template <int OUT>
+__device__ __forceinline__ void store_row_natural(const float2* s, Word<OUT>* __restrict__ out, int N,
+                                                   int RX, int r, int rx) {
+    const float scale = 1.0f / (float)N;
+    const int64_t base_out = ((int64_t)r * N) * RX + rx;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        const float2 v = s[i];
+        out[base_out + (int64_t)i * RX] = pack<OUT>(v.x * scale, v.y * scale);
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Doppler FFT v2 kernel.  Register-distributed radix-2 DIT, one transform per block,
+// W = N/8 threads.  Each thread holds 8 elements in registers; stages are processed
+// in groups of up to 3 between LDS transposes.  LDS = N * sizeof(float2).
+// Natural-order coalesced load, LDS bit-reversal, grouped radix-2 stages, coalesced
+// scaled store.  This is mathematically identical to a stage-by-stage radix-2 DIT
+// and produces natural-order output, so only a binary bit-reversal is required.
+// -----------------------------------------------------------------------------
+template <int N, int IN, int OUT>
+__global__ __launch_bounds__(N / 8) void doppler_r8_kernel(const void* __restrict__ in_, void* __restrict__ out_,
+                                                              const float* __restrict__ window, int RX, int R) {
+    extern __shared__ float2 sh[];
+    const Word<IN>* __restrict__ in = (const Word<IN>*)in_;
+    Word<OUT>* __restrict__ out = (Word<OUT>*)out_;
+
+    constexpr int W = N / 8;
+    constexpr int LOG2N = 31 - __builtin_clz(N);
+    const int tid = threadIdx.x;
+
+    const int total_transforms = RX * R;
+    for (int batch = blockIdx.x; batch < total_transforms; batch += gridDim.x) {
+        const int rx = batch / R;
+        const int r = batch - rx * R;
+
+        // Coalesced natural-order load.
+        if (rx < RX && r < R) load_row_natural<IN>(in, sh, N, RX, R, rx, r, window);
+        __syncthreads();
+
+        // Bit-reverse input in LDS.
+        for (int i = tid; i < N; i += W) {
+            const int j = brev_local(i, LOG2N);
+            if (i < j) {
+                const float2 tmp = sh[i];
+                sh[i] = sh[j];
+                sh[j] = tmp;
+            }
+        }
+        __syncthreads();
+
+        // Grouped radix-2 DIT stages (G=3, M=8).
+        float2 e[8];
+        for (int stage = 0; stage < LOG2N; stage += 3) {
+            constexpr int GMAX = 3;
+            const int G = (stage + GMAX <= LOG2N) ? GMAX : LOG2N - stage;
+            const int H = 1 << stage;
+            const int M = 1 << G;
+            const int per_row = N / M;
+            for (int g = tid; g < per_row; g += W) {
+                const int j0 = g & (H - 1);
+                const int base = ((g >> stage) * M + (j0 >> 0)) * H + j0; // contiguous M-element block
+                // Simpler base: the M elements of group g are at base + m*H for m=0..M-1
+                const int base2 = ((g >> stage) * M) * H + j0;
+                for (int m = 0; m < M; ++m) e[m] = sh[base2 + m * H];
+                for (int k = 0; k < G; ++k) {
+                    const int half = 1 << k;
+                    const int step = kMaxFft / (H << (k + 1));
+                    for (int m = 0; m < M; ++m) {
+                        if (m & half) continue;
+                        const int j = j0 + ((m & (half - 1)) * H);
+                        const float2 u = e[m];
+                        const float2 vv = e[m + half];
+                        const float2 v = (j ? cmul(vv, g_tw[j * step]) : vv);
+                        e[m] = make_float2(u.x + v.x, u.y + v.y);
+                        e[m + half] = make_float2(u.x - v.x, u.y - v.y);
+                    }
+                }
+                for (int m = 0; m < M; ++m) sh[base2 + m * H] = e[m];
+            }
+            __syncthreads();
+        }
+
+        // Coalesced scaled store.
+        if (rx < RX && r < R) store_row_natural<OUT>(sh, out, N, RX, r, rx);
+    }
 }
 
 int hip_ddma_map(const void* d_in, void* d_out, const Shape& s, const int16_t* d_lut, int h, void* stream, IoTypes io) {

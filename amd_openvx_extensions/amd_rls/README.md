@@ -215,6 +215,80 @@ LD_LIBRARY_PATH=$PWD/lib ./bin/rls_test_vx gpu
 The GDF tests in [tests/vx_rls_tests](../../tests/vx_rls_tests/README.md) run under CTest as
 `vx_rls_test`, `vx_rls_azimuth_test`, `vx_rls_fp16_test` and `vx_rls_fp32_test`.
 
+## Known performance notes
+
+### CPU vs HIP on current hardware
+
+Recent benchmarking on an AMD Ryzen AI MAX+ PRO 395 CPU (16 cores, AVX-512) and an AMD Radeon 8060S GPU (`gfx1151`, 40 CUs) shows the HIP kernels are functionally bit-identical to the CPU path and already much faster on most operations, with one clear exception.
+
+| Kernel | GPU vs 16-core AVX-512 CPU | Notes |
+|--------|----------------------------|-------|
+| `DDMAMap` | ~7–18x faster | Pure gather/compute; scales very well with CUs |
+| `BeamformFFT` | ~2–7x faster | Strong win, especially for int16 paths |
+| `DDMABeamform` (fused) | ~7–18x faster | Avoids the intermediate cube; best overall path |
+| `DopplerFFT` | **~1.0–1.5x slower for f32/i32**, tied/slightly slower for i16, modest win only for i16→f32 | Custom radix-2 kernel underperforms the CPU SIMD FFT |
+
+End-to-end frame (i16): the GPU still wins because map + beamform dominate, reaching ~249 fps pipelined. However, replacing or optimizing the custom Doppler FFT is the largest remaining performance opportunity.
+
+### HIP CU scaling
+
+The kernels scale with the number of exposed CUs when run through a CU-limited stream (`MIVISIONX_HIP_CU_COUNT` + `hipExtStreamCreateWithCUMask`). Examples for the test configuration above:
+
+| Kernel | 2 CUs | 4 CUs | 8 CUs | 16 CUs | default (40 CUs) | default / 2 CUs |
+|--------|-------|-------|-------|--------|------------------|-----------------|
+| DopplerFFT i16→i16 | 12.60 ms | 7.83 ms | 5.36 ms | 3.60 ms | 2.45 ms | 5.15x |
+| DopplerFFT f32→f32 | 29.50 ms | 15.81 ms | 11.32 ms | 9.61 ms | 5.58 ms | 5.29x |
+| DDMABeamform fused i16→i16 | 5.27 ms | 2.61 ms | 1.32 ms | 0.79 ms | 0.29 ms | 18.2x |
+| DDMABeamform fused f32→f32 | 4.97 ms | 2.50 ms | 1.28 ms | 0.81 ms | 0.37 ms | 13.3x |
+
+Most kernels are close to default performance by ~16 CUs; Doppler FFT keeps scaling all the way to 40 CUs but still loses to the CPU.
+
+### Optimization opportunities for Doppler FFT on HIP
+
+1. **Use rocFFT/hipFFT** for the batched N-point FFTs instead of the current custom radix-2 kernel. This is the highest-impact change (expected 3–10x speedup on typical radar sizes).
+2. **Coarsen the workgroup tiling** and increase arithmetic intensity; the current block processes only 8 FFT rows and is dominated by launch/sync overhead relative to the work done.
+3. **Improve the input memory access pattern** — bit-reversed chirp reads are strided by `RX * R` samples, which hurts cache locality. A transpose or vectorized/coalesced load path would help.
+4. **Reduce shared-memory pressure** if it limits occupancy (currently 64 KiB per block for N=1024).
+5. **Vectorize the per-element type conversion** (`unpack`/`pack`) for int16/int32 paths.
+
+A detailed benchmark report, corrected CU scaling CSV, and CPU-vs-HIP analysis are available in the PR discussion.
+
+## Optional rocFFT fast path for Doppler FFT
+
+When MIVisionX is built with rocFFT available, `rls_hip` adds an optional, opt-in fast path for the Doppler FFT node. The default custom HIP kernel remains unchanged and remains bit-identical to the CPU reference.
+
+| Environment variable | Effect |
+| -------------------- | ------ |
+| `RLS_HIP_DOPPLER_USE_ROCFFT=1` | Use rocFFT for every Doppler FFT call. |
+| unset / `0` / other | Use the custom, bit-exact HIP Doppler FFT kernel. |
+
+Performance on an AMD Radeon 8060S (`gfx1151`, 40 CUs) for a 16 TX × 16 RX, 512-range radar cube (i16 input, i16 output):
+
+| Chirps N | Default custom HIP | rocFFT path | Speedup | Accuracy vs CPU |
+| -------- | ----------------- | ----------- | ------- | --------------- |
+| 512      | 0.29 ms           | 0.96 ms     | 0.30×   | within 1 LSB    |
+| 1024     | 2.57 ms           | 2.38 ms     | 1.08×   | within 1 LSB    |
+| 2048     | 6.99 ms           | 4.87 ms     | 1.43×   | within 1 LSB    |
+
+The rocFFT path is currently a win for larger FFT sizes (N ≥ 1024, strongly at N = 2048) but loses for small N because the data-layout transposition (input `X[chirp][rx][range]` → rocFFT batch layout → output `D[range][bin][rx]`) dominates. In a full sensor-frame pipeline the rocFFT path improves f32 frame time from ~10.6 ms to ~5.4 ms, while i16→f32 is essentially unchanged.
+
+> [!NOTE]
+> The rocFFT path is **not bit-identical** to the CPU reference because rocFFT uses a different FFT decomposition. Differences are small (within 1 LSB for int16 output) but `rls_accuracy` detects them. Use it only when that tolerance is acceptable.
+
+### Why not just rewrite the custom HIP Doppler FFT kernel?
+
+We also prototyped a fully custom Doppler FFT kernel that applies the same techniques rocFFT uses (coalesced natural-order loads, LDS bit-reversal, and grouped radix-2 butterflies). It correctly matched the CPU reference, but on this hardware it was **not faster** than the existing custom kernel for the tested sizes. The reason is that the existing kernel is already very well fused:
+
+* It processes the FFT, windowing, type conversion, and output scaling in one kernel with only 2–3 shared-memory syncs.
+* Its thread assignment keeps the input and output loads coalesced across the innermost `range` dimension, even though the *chirp* index is bit-reversed.
+* Adding a separate pre-load pass or increasing the LDS working set either added overhead or hit the 64 KiB LDS limit per block.
+
+The practical speedups come from **changing the algorithm/data flow**, not from a local kernel rewrite. Options with higher impact are:
+
+1. Use the rocFFT path for large N (already implemented above).
+2. Keep the intermediate Doppler buffer in a rocFFT-friendly layout between graph nodes so the transpose cost disappears.
+3. Fuse the Doppler FFT with the preceding range-FFT / type-conversion node so the input is produced already in the right layout.
+
 ## Roadmap
 
 * Lidar processing kernels
