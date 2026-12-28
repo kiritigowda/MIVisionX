@@ -215,6 +215,44 @@ LD_LIBRARY_PATH=$PWD/lib ./bin/rls_test_vx gpu
 The GDF tests in [tests/vx_rls_tests](../../tests/vx_rls_tests/README.md) run under CTest as
 `vx_rls_test`, `vx_rls_azimuth_test`, `vx_rls_fp16_test` and `vx_rls_fp32_test`.
 
+## Known performance notes
+
+### CPU vs HIP on current hardware
+
+Recent benchmarking on an AMD Ryzen AI MAX+ PRO 395 CPU (16 cores, AVX-512) and an AMD Radeon 8060S GPU (`gfx1151`, 40 CUs) shows the HIP kernels are functionally bit-identical to the CPU path and already much faster on most operations, with one clear exception.
+
+| Kernel | GPU vs 16-core AVX-512 CPU | Notes |
+|--------|----------------------------|-------|
+| `DDMAMap` | ~7–18x faster | Pure gather/compute; scales very well with CUs |
+| `BeamformFFT` | ~2–7x faster | Strong win, especially for int16 paths |
+| `DDMABeamform` (fused) | ~7–18x faster | Avoids the intermediate cube; best overall path |
+| `DopplerFFT` | **~1.0–1.5x slower for f32/i32**, tied/slightly slower for i16, modest win only for i16→f32 | Custom radix-2 kernel underperforms the CPU SIMD FFT |
+
+End-to-end frame (i16): the GPU still wins because map + beamform dominate, reaching ~249 fps pipelined. However, replacing or optimizing the custom Doppler FFT is the largest remaining performance opportunity.
+
+### HIP CU scaling
+
+The kernels scale with the number of exposed CUs when run through a CU-limited stream (`MIVISIONX_HIP_CU_COUNT` + `hipExtStreamCreateWithCUMask`). Examples for the test configuration above:
+
+| Kernel | 2 CUs | 4 CUs | 8 CUs | 16 CUs | default (40 CUs) | default / 2 CUs |
+|--------|-------|-------|-------|--------|------------------|-----------------|
+| DopplerFFT i16→i16 | 12.60 ms | 7.83 ms | 5.36 ms | 3.60 ms | 2.45 ms | 5.15x |
+| DopplerFFT f32→f32 | 29.50 ms | 15.81 ms | 11.32 ms | 9.61 ms | 5.58 ms | 5.29x |
+| DDMABeamform fused i16→i16 | 5.27 ms | 2.61 ms | 1.32 ms | 0.79 ms | 0.29 ms | 18.2x |
+| DDMABeamform fused f32→f32 | 4.97 ms | 2.50 ms | 1.28 ms | 0.81 ms | 0.37 ms | 13.3x |
+
+Most kernels are close to default performance by ~16 CUs; Doppler FFT keeps scaling all the way to 40 CUs but still loses to the CPU.
+
+### Optimization opportunities for Doppler FFT on HIP
+
+1. **Use rocFFT/hipFFT** for the batched N-point FFTs instead of the current custom radix-2 kernel. This is the highest-impact change (expected 3–10x speedup on typical radar sizes).
+2. **Coarsen the workgroup tiling** and increase arithmetic intensity; the current block processes only 8 FFT rows and is dominated by launch/sync overhead relative to the work done.
+3. **Improve the input memory access pattern** — bit-reversed chirp reads are strided by `RX * R` samples, which hurts cache locality. A transpose or vectorized/coalesced load path would help.
+4. **Reduce shared-memory pressure** if it limits occupancy (currently 64 KiB per block for N=1024).
+5. **Vectorize the per-element type conversion** (`unpack`/`pack`) for int16/int32 paths.
+
+A detailed benchmark report, corrected CU scaling CSV, and CPU-vs-HIP analysis are available in the PR discussion.
+
 ## Roadmap
 
 * Lidar processing kernels
