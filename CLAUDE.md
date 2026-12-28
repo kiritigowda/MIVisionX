@@ -13,7 +13,8 @@ MIVisionX/
 │       ├── hipvx/                 # HIP GPU backend kernels
 │       └── include/               # Khronos OpenVX 1.3.2 standard headers (VX/) + AMD extensions
 ├── amd_openvx_extensions/         # OpenVX extension modules
-│   └── amd_rpp/                   # ROCm Performance Primitives extension (CPU/HIP; CPU-only with OpenCL core)
+│   ├── amd_rpp/                   # ROCm Performance Primitives extension (CPU/HIP; CPU-only with OpenCL core)
+│   └── amd_rls/                   # Radar & Lidar Sensing extension: radar Doppler/DDMA/beamforming kernels (CPU/HIP)
 ├── utilities/                     # CLI tools
 │   └── runvx/                     # OpenVX graph executor
 ├── tests/                         # Test suites
@@ -21,7 +22,8 @@ MIVisionX/
 │   ├── openvx_api_tests/          # Individual API test programs
 │   ├── amd_openvx_gdfs/           # GDF (Graph Description Format) test scripts
 │   ├── vision_tests/              # Python-driven vision node tests
-│   └── vx_rpp_tests/              # AMD RPP extension GDF tests
+│   ├── vx_rpp_tests/              # AMD RPP extension GDF tests
+│   └── vx_rls_tests/              # AMD RLS extension GDF tests
 ├── apps/                          # Sample CV apps (bubble_pop, optical_flow) - OpenVX + OpenCV, built separately
 ├── samples/                       # Sample GDF graphs and c_samples (canny)
 ├── cmake/                         # CMake find modules
@@ -71,7 +73,7 @@ Default install prefix: `${ROCM_PATH}` (defaults to `/opt/rocm`).
 
 ### Build Output
 
-- Libraries go to `build/lib/` (`libopenvx.so`, `libvxu.so`, `libvx_rpp.so`)
+- Libraries go to `build/lib/` (`libopenvx.so`, `libvxu.so`, `libvx_rpp.so`, `libvx_rls.so`)
 - Binaries go to `build/bin/` (`runvx`)
 
 ## OpenVX Conformance Tests

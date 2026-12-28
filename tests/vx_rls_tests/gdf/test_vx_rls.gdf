@@ -1,0 +1,24 @@
+# vx_rls: DDMA-MIMO radar chain, 1024 chirps x 16 RX x 16 TX x 512 range bins, 4 x 64 virtual array.
+#   DopplerFFT -> DDMAMap -> BeamformFFT (separate nodes, virtual intermediates)
+#   DopplerFFT -> DDMABeamform           (fused node)
+# Tensors are INT16 complex I/Q; dims are listed innermost first.
+import vx_rls
+
+data raw       = tensor:4,{2,512,16,1024},INT16,0
+data window    = tensor:1,{1024},FLOAT32,0
+data doppler   = virtual-tensor:4,{2,16,1024,512},INT16,0
+data array     = virtual-tensor:4,{128,4,64,512},INT16,0
+data beams     = tensor:4,{8,64,64,512},INT16,0
+data beams_f   = tensor:4,{8,64,64,512},INT16,0
+data hyp       = scalar:INT32,4
+data num_tx    = scalar:INT32,16
+data rows      = scalar:INT32,4
+data mode      = scalar:INT32,1
+
+init raw    @fill~i16~1000
+init window @fill~f32~1.0
+
+node org.rls.DopplerFFT   raw doppler window
+node org.rls.DDMAMap      doppler array hyp num_tx rows null
+node org.rls.BeamformFFT  array beams mode
+node org.rls.DDMABeamform doppler beams_f hyp num_tx rows mode null

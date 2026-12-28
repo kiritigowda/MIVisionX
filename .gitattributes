@@ -31,3 +31,4 @@ CMakeLists.txt text eol=lf
 *.o          binary
 *.dll        binary
 *.exe        binary
+*.bin        binary

@@ -4,16 +4,17 @@
 
 <p align="center"><img width="70%" src="https://raw.githubusercontent.com/ROCm/MIVisionX/develop/docs/data/MIVisionX.png" /></p>
 
-AMD MIVisionX is a computer vision toolkit built around a highly optimized, conformant open-source implementation of the <a href="https://registry.khronos.org/OpenVX/specs/1.3.2/html/OpenVX_Specification_1_3_2.html" target="_blank">Khronos OpenVX&trade; 1.3.2</a> specification. As of the `4.0.0` release, MIVisionX ships three components: the [AMD OpenVX&trade;](amd_openvx/README.md) engine, the [AMD RPP](amd_openvx_extensions/amd_rpp/README.md) OpenVX extension, and the [RunVX](utilities/runvx/README.md#amd-runvx) graph executor — across `CPU`, `HIP`, and `OpenCL` backends.
+AMD MIVisionX is a computer vision toolkit built around a highly optimized, conformant open-source implementation of the <a href="https://registry.khronos.org/OpenVX/specs/1.3.2/html/OpenVX_Specification_1_3_2.html" target="_blank">Khronos OpenVX&trade; 1.3.2</a> specification. MIVisionX ships the [AMD OpenVX&trade;](amd_openvx/README.md) engine, the [AMD RPP](amd_openvx_extensions/amd_rpp/README.md) and [AMD RLS](amd_openvx_extensions/amd_rls/README.md) OpenVX extensions, and the [RunVX](utilities/runvx/README.md#amd-runvx) graph executor — across `CPU`, `HIP`, and `OpenCL` backends.
 
 ## AMD OpenVX&trade; Extensions
 
-The OpenVX framework provides a mechanism for vendors to add new vision functionality. MIVisionX ships the following extension on top of the [AMD OpenVX&trade;](amd_openvx/README.md) core engine:
+The OpenVX framework provides a mechanism for vendors to add new vision functionality. MIVisionX ships the following extensions on top of the [AMD OpenVX&trade;](amd_openvx/README.md) core engine:
 
 * [amd_rpp](amd_openvx_extensions/amd_rpp/README.md): Interface to [ROCm Performance Primitives](https://github.com/ROCm/rpp) (RPP) for image/tensor augmentation via [rocAL](https://github.com/ROCm/rocAL)
+* [amd_rls](amd_openvx_extensions/amd_rls/README.md): Radar & Lidar Sensing kernels (radar Doppler FFT, DDMA mapping, beamforming FFT) that run in OpenVX graphs alongside vision nodes
 
 > [!NOTE]
-> `amd_rpp` supports only the `CPU` and `HIP` backends (RPP has dropped OpenCL support). When the core is built with the `OpenCL` backend, `amd_rpp` is built in CPU-only mode.
+> `amd_rpp` and `amd_rls` support only the `CPU` and `HIP` backends (RPP has dropped OpenCL support). When the core is built with the `OpenCL` backend, both are built in CPU-only mode.
 
 ## Utilities
 
@@ -154,7 +155,7 @@ The installer copies files to `/opt/rocm`:
 | Path | Contents |
 |------|----------|
 | `/opt/rocm/bin` | Executables (`runvx`) |
-| `/opt/rocm/lib` | Libraries (`libopenvx.so`, `libvxu.so`, `libvx_rpp.so`) |
+| `/opt/rocm/lib` | Libraries (`libopenvx.so`, `libvxu.so`, `libvx_rpp.so`, `libvx_rls.so`) |
 | `/opt/rocm/include/mivisionx` | Header files |
 | `/opt/rocm/share/mivisionx` | Samples |
 | `/opt/rocm/share/doc/mivisionx` | Documentation |

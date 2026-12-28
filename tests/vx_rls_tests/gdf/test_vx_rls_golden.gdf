@@ -1,0 +1,33 @@
+# vx_rls: golden-data test. Reads a synthetic radar cube and compares every output with reference
+# data from an independent Python reference pipeline (tests/vx_rls_tests/inputs, see the README there).
+#   16 TX x 16 RX DDMA-MIMO, 1024 chirps, range bins 134..141 (8 of 512, around the target),
+#   4 x 64 virtual array, DDMA hypothesis 4, no Doppler window.
+#   DopplerFFT -> DDMAMap -> BeamformFFT (azimuth + elevation)
+#   DopplerFFT -> DDMABeamform (azimuth + elevation) and DDMABeamform (azimuth)
+# Every compare is exact (INT16, max error 0). Run with -root pointing at tests/vx_rls_tests:
+#   runvx -root:tests/vx_rls_tests file tests/vx_rls_tests/gdf/test_vx_rls_golden.gdf
+import vx_rls
+
+data raw       = tensor:4,{2,8,16,1024},INT16,0
+data doppler   = tensor:4,{2,16,1024,8},INT16,0
+data array     = virtual-tensor:4,{128,4,64,8},INT16,0
+data beams     = tensor:4,{8,64,64,8},INT16,0
+data beams_f   = tensor:4,{8,64,64,8},INT16,0
+data beams_az  = tensor:4,{8,64,64,8},INT16,0
+data hyp       = scalar:INT32,4
+data num_tx    = scalar:INT32,16
+data rows      = scalar:INT32,4
+data mode_azel = scalar:INT32,1
+data mode_az   = scalar:INT32,0
+
+read    raw      ~/inputs/input.bin
+compare doppler  ~/inputs/golden_doppler.bin
+compare beams    ~/inputs/golden_beams.bin
+compare beams_f  ~/inputs/golden_beams.bin
+compare beams_az ~/inputs/golden_beams_az.bin
+
+node org.rls.DopplerFFT   raw doppler null
+node org.rls.DDMAMap      doppler array hyp num_tx rows null
+node org.rls.BeamformFFT  array beams mode_azel
+node org.rls.DDMABeamform doppler beams_f hyp num_tx rows mode_azel null
+node org.rls.DDMABeamform doppler beams_az hyp num_tx rows mode_az null

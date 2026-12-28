@@ -85,3 +85,7 @@ if(rpp_FOUND)
 else()
     message("-- ${Red}WARNING: AMD RPP Not Found -- OpenVX Extension amd_rpp module excluded${ColourReset}")
 endif()
+
+# AMD Radar & Lidar Sensing OpenVX extension (CPU / HIP)
+add_subdirectory(amd_rls)
+message("-- ${Green}AMD Radar & Lidar Sensing -- amd_rls module added${ColourReset}")
