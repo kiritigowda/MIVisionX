@@ -71,6 +71,15 @@ if(RLS_ENABLE_HIP)
     set_target_properties(rls_hip PROPERTIES POSITION_INDEPENDENT_CODE ON)
     # hip::device carries the --offload-arch flags (GPU_TARGETS); keep it private to the HIP source.
     target_link_libraries(rls_hip PUBLIC hip::host PRIVATE hip::device)
+    # Optional rocFFT fast path for the Doppler FFT.
+    find_package(rocfft QUIET)
+    if(rocfft_FOUND)
+        target_compile_definitions(rls_hip PRIVATE RLS_HAVE_ROCFFT=1)
+        target_link_libraries(rls_hip PUBLIC roc::rocfft)
+        message("-- ${Green}vx_rls -- rocFFT fast path enabled${ColourReset}")
+    else()
+        message("-- ${Yellow}vx_rls -- rocFFT not found; using custom HIP Doppler FFT${ColourReset}")
+    endif()
     # As on the CPU: no fused multiply-add, so the HIP results are bit-identical to the CPU ones.
     target_compile_options(rls_hip PRIVATE -ffp-contract=off)
     target_link_libraries(rls_compute PUBLIC rls_hip)

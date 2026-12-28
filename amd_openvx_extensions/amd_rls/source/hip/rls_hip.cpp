@@ -37,6 +37,10 @@ THE SOFTWARE.
 // Work distribution is grid-stride, so any workgroup count produces the full output.
 #include <hip/hip_runtime.h>
 
+#if RLS_HAVE_ROCFFT
+#include <rocfft/rocfft.h>
+#endif
+
 #include <algorithm>
 #include <cstdio>
 #include <mutex>
@@ -472,18 +476,176 @@ int launch_beamform(const void* d_in, void* d_out, const Shape& sh, const int16_
     return 0;
 }
 
+
+#if RLS_HAVE_ROCFFT
+namespace {
+// Lightweight per-process rocFFT cache. We create one plan per (N, batch_count) shape.
+struct RocfftDopplerPlan {
+    rocfft_plan plan = nullptr;
+    int N = 0;
+    int64_t batches = 0;
+    size_t work_size = 0;
+    void* work_buf = nullptr;
+    rocfft_execution_info info = nullptr;
+};
+
+static std::mutex g_rocfft_mutex;
+static std::vector<RocfftDopplerPlan> g_rocfft_plans;
+static std::mutex g_temp_mutex;
+static void* g_temp_buf = nullptr;
+static size_t g_temp_size = 0;
+
+static float2* get_temp_buffer(size_t bytes) {
+    std::lock_guard<std::mutex> lock(g_temp_mutex);
+    if (g_temp_size < bytes) {
+        hipFree(g_temp_buf);
+        if (hipMalloc(&g_temp_buf, bytes) != hipSuccess) { g_temp_buf = nullptr; g_temp_size = 0; return nullptr; }
+        g_temp_size = bytes;
+    }
+    return (float2*)g_temp_buf;
+}
+
+static void free_temp_buffer() {
+    std::lock_guard<std::mutex> lock(g_temp_mutex);
+    hipFree(g_temp_buf);
+    g_temp_buf = nullptr;
+    g_temp_size = 0;
+}
+
+static RocfftDopplerPlan* get_rocfft_plan(int N, int64_t batches, hipStream_t stream) {
+    std::lock_guard<std::mutex> lock(g_rocfft_mutex);
+    for (auto& p : g_rocfft_plans) {
+        if (p.N == N && p.batches == batches) return &p;
+    }
+    rocfft_setup();
+    RocfftDopplerPlan p;
+    p.N = N;
+    p.batches = batches;
+    size_t length = (size_t)N;
+    rocfft_status s = rocfft_plan_create(&p.plan, rocfft_placement_notinplace,
+        rocfft_transform_type_complex_forward, rocfft_precision_single,
+        1, &length, batches, nullptr);
+    if (s != rocfft_status_success) {
+        fprintf(stderr, "vx_rls: rocfft_plan_create failed\n");
+        return nullptr;
+    }
+    rocfft_plan_get_work_buffer_size(p.plan, &p.work_size);
+    if (p.work_size > 0) {
+        if (hipMalloc(&p.work_buf, p.work_size) != hipSuccess) { p.work_buf = nullptr; }
+    }
+    rocfft_execution_info_create(&p.info);
+    if (p.work_buf) {
+        rocfft_execution_info_set_work_buffer(p.info, p.work_buf, p.work_size);
+    }
+    g_rocfft_plans.push_back(p);
+    return &g_rocfft_plans.back();
+}
+
 }  // namespace
+#endif  // RLS_HAVE_ROCFFT
+
+// [batch][chirp] where batch = rx * ranges. The output of rocFFT is also [batch][chirp].
+// Unpack+window one chirp c across all batches. Each block handles one chirp c.
+// Input for chirp c: X[c][rx][r] = in[(c*RX + rx)*R + r] (contiguous for fixed c).
+// Output: tmp[batch][c] where batch = rx*R + r. We scatter writes across batches.
+// Use LDS to stage a warp/block of input values and coalesce the strided writes.
+template <int IN>
+__global__ void doppler_unpack_window_kernel(const void* __restrict__ in_, float2* __restrict__ out,
+                                             const float* __restrict__ window, int N, int RX, int R) {
+    const Word<IN>* __restrict__ in = (const Word<IN>*)in_;
+    const int c = blockIdx.x;
+    if (c >= N) return;
+    const int rx = blockIdx.y;
+    if (rx >= RX) return;
+    const int64_t base_in = ((int64_t)c * RX + rx) * R;
+    // Process this (c, rx) row of R ranges in tiles using LDS for coalesced scatter.
+    __shared__ float2 tile[256];
+    const float wval = window ? window[c] : 1.0f;
+    for (int tile_start = 0; tile_start < R; tile_start += 256) {
+        int r = tile_start + threadIdx.x;
+        float2 v = (r < R) ? unpack<IN>(in[base_in + r]) : make_float2(0.f, 0.f);
+        if (window && r < R) v = make_float2(v.x * wval, v.y * wval);
+        tile[threadIdx.x] = v;
+        __syncthreads();
+        // Write tile to tmp[batch][c], batch = rx*R + r, so consecutive r are consecutive in tmp.
+        // Each thread writes one element; memory is coalesced because base offset = (rx*R + tile_start)*N + c.
+        if (r < R) {
+            int64_t batch = (int64_t)rx * R + r;
+            out[batch * N + c] = tile[threadIdx.x];
+        }
+        __syncthreads();
+    }
+}
+
+template <int OUT>
+__global__ void doppler_pack_kernel(const float2* __restrict__ in_, void* __restrict__ out_, int N, int RX, int R) {
+    Word<OUT>* __restrict__ out = (Word<OUT>*)out_;
+    // One block per (rx, r), threads cover bins. Fuses 1/N scaling with packing.
+    const int rx = blockIdx.x;
+    const int r = blockIdx.y;
+    if (rx >= RX || r >= R) return;
+    const int64_t base_tmp = ((int64_t)rx * R + r) * N;
+    const int64_t base_out = ((int64_t)r * N) * RX + rx;
+    const float scale = 1.0f / N;
+    for (int bin = threadIdx.x; bin < N; bin += blockDim.x) {
+        float2 v = in_[base_tmp + bin];
+        v.x *= scale; v.y *= scale;
+        out[base_out + (int64_t)bin * RX] = pack<OUT>(v.x, v.y);
+    }
+}
+
+}  // namespace
+
 
 int hip_doppler_fft(const void* d_in, void* d_out, int chirps, int rx, int ranges, const float* d_window,
                     int num_blocks, void* stream, IoTypes io) {
     if (init_twiddles()) return -1;
     const int log2n = log2i(chirps);
     if (chirps < 2 || chirps > kMaxFft || (1 << log2n) != chirps || rx < 1 || ranges < 1) return -1;
+    auto st = (hipStream_t)stream;
+
+#if RLS_HAVE_ROCFFT
+    {
+        const char* env = getenv("RLS_HIP_DOPPLER_USE_ROCFFT");
+        if (env && env[0] == '1') {
+            const int64_t batches = (int64_t)rx * ranges;
+            const size_t float2_count = (size_t)batches * chirps;
+            const size_t float2_bytes = float2_count * sizeof(float2);
+            RocfftDopplerPlan* plan = get_rocfft_plan(chirps, batches, st);
+            if (!plan) return -1;
+
+            float2* tmp = get_temp_buffer(float2_bytes);
+            if (!tmp) return -1;
+
+            with_types(io, [&](auto I, auto O) {
+                constexpr int IN = decltype(I)::value, OUT = decltype(O)::value;
+                dim3 grid_u(chirps, rx, 1);
+                hipLaunchKernelGGL((doppler_unpack_window_kernel<IN>), grid_u, dim3(256), 0, st,
+                                   d_in, tmp, d_window, chirps, rx, ranges);
+            });
+
+            float2* in_ptr = tmp;
+            float2* out_ptr = tmp;
+            rocfft_status rs = rocfft_execute(plan->plan, (void**)&in_ptr, (void**)&out_ptr, plan->info);
+            if (rs != rocfft_status_success) { fprintf(stderr, "vx_rls: rocfft_execute failed\n"); return -1; }
+
+            with_types(io, [&](auto I2, auto O) {
+                (void)I2;
+                constexpr int OUT = decltype(O)::value;
+                dim3 grid_p(rx, ranges, 1);
+                hipLaunchKernelGGL((doppler_pack_kernel<OUT>), grid_p, dim3(256), 0, st,
+                                   tmp, d_out, chirps, rx, ranges);
+            });
+            RLS_HIP_CHECK(hipGetLastError());
+            return 0;
+        }
+    }
+#endif  // RLS_HAVE_ROCFFT
+
     const int rows = std::min(64, kDopplerComplex / chirps);
     const int xt = std::min(rows, rx % 4 == 0 ? 4 : rx % 2 == 0 ? 2 : 1);  // channels per work item
     const int xt_log = log2i(xt), rt = rows / xt, rtiles = (ranges + rt - 1) / rt;
     const int blocks = resolve_blocks(num_blocks, (long)(rx / xt) * rtiles);
-    auto st = (hipStream_t)stream;
     with_types(io, [&](auto I, auto O) {
         constexpr int IN = decltype(I)::value, OUT = decltype(O)::value;
 #define RLS_LAUNCH_DOPPLER(L)                                                                                \

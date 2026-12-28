@@ -253,6 +253,42 @@ Most kernels are close to default performance by ~16 CUs; Doppler FFT keeps scal
 
 A detailed benchmark report, corrected CU scaling CSV, and CPU-vs-HIP analysis are available in the PR discussion.
 
+## Optional rocFFT fast path for Doppler FFT
+
+When MIVisionX is built with rocFFT available, `rls_hip` adds an optional, opt-in fast path for the Doppler FFT node. The default custom HIP kernel remains unchanged and remains bit-identical to the CPU reference.
+
+| Environment variable | Effect |
+| -------------------- | ------ |
+| `RLS_HIP_DOPPLER_USE_ROCFFT=1` | Use rocFFT for every Doppler FFT call. |
+| unset / `0` / other | Use the custom, bit-exact HIP Doppler FFT kernel. |
+
+Performance on an AMD Radeon 8060S (`gfx1151`, 40 CUs) for a 16 TX × 16 RX, 512-range radar cube (i16 input, i16 output):
+
+| Chirps N | Default custom HIP | rocFFT path | Speedup | Accuracy vs CPU |
+| -------- | ----------------- | ----------- | ------- | --------------- |
+| 512      | 0.29 ms           | 0.96 ms     | 0.30×   | within 1 LSB    |
+| 1024     | 2.57 ms           | 2.38 ms     | 1.08×   | within 1 LSB    |
+| 2048     | 6.99 ms           | 4.87 ms     | 1.43×   | within 1 LSB    |
+
+The rocFFT path is currently a win for larger FFT sizes (N ≥ 1024, strongly at N = 2048) but loses for small N because the data-layout transposition (input `X[chirp][rx][range]` → rocFFT batch layout → output `D[range][bin][rx]`) dominates. In a full sensor-frame pipeline the rocFFT path improves f32 frame time from ~10.6 ms to ~5.4 ms, while i16→f32 is essentially unchanged.
+
+> [!NOTE]
+> The rocFFT path is **not bit-identical** to the CPU reference because rocFFT uses a different FFT decomposition. Differences are small (within 1 LSB for int16 output) but `rls_accuracy` detects them. Use it only when that tolerance is acceptable.
+
+### Why not just rewrite the custom HIP Doppler FFT kernel?
+
+We also prototyped a fully custom Doppler FFT kernel that applies the same techniques rocFFT uses (coalesced natural-order loads, LDS bit-reversal, and grouped radix-2 butterflies). It correctly matched the CPU reference, but on this hardware it was **not faster** than the existing custom kernel for the tested sizes. The reason is that the existing kernel is already very well fused:
+
+* It processes the FFT, windowing, type conversion, and output scaling in one kernel with only 2–3 shared-memory syncs.
+* Its thread assignment keeps the input and output loads coalesced across the innermost `range` dimension, even though the *chirp* index is bit-reversed.
+* Adding a separate pre-load pass or increasing the LDS working set either added overhead or hit the 64 KiB LDS limit per block.
+
+The practical speedups come from **changing the algorithm/data flow**, not from a local kernel rewrite. Options with higher impact are:
+
+1. Use the rocFFT path for large N (already implemented above).
+2. Keep the intermediate Doppler buffer in a rocFFT-friendly layout between graph nodes so the transpose cost disappears.
+3. Fuse the Doppler FFT with the preceding range-FFT / type-conversion node so the input is produced already in the right layout.
+
 ## Roadmap
 
 * Lidar processing kernels
