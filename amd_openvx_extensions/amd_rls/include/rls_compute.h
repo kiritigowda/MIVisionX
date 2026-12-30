@@ -126,8 +126,17 @@ void ddma_beamform_cpu(const void* in, void* out, const Shape& s, const int16_t*
 
 // ---- HIP (device pointers, asynchronous on `stream`). Return 0 on success. ----
 // num_blocks: workgroups launched; <= 0 selects automatically.
+// Doppler FFT: with a device workspace d_work of hip_doppler_workspace_bytes() it runs in two passes
+// (FFT into rows T[rx][range][bin], then a tiled transpose to D), which keeps both the cube reads and
+// the D writes contiguous; without one (d_work = nullptr) it runs as a single pass, whose strided
+// accesses rely on the GPU caches. Both give identical results.
+// hip_doppler_two_pass_preferred: whether the two-pass form is the faster one on the current
+// device (measured: integrated GPUs, e.g. gfx1151, at every size; discrete GPUs from 2048 chirps;
+// an RX 7900 XT is faster single-pass up to 1024 chirps).
+size_t hip_doppler_workspace_bytes(int chirps, int rx, int ranges, IoTypes io = {});
+bool hip_doppler_two_pass_preferred(int chirps, int rx, int ranges, IoTypes io = {});
 int hip_doppler_fft(const void* d_in, void* d_out, int chirps, int rx, int ranges, const float* d_window,
-                    int num_blocks, void* stream, IoTypes io = {});
+                    int num_blocks, void* stream, IoTypes io = {}, void* d_work = nullptr);
 int hip_ddma_map(const void* d_in, void* d_out, const Shape& s, const int16_t* d_lut, int h, void* stream,
                  IoTypes io = {});
 int hip_beamform_fft(const void* d_in, void* d_out, const Shape& s, int mode, int num_blocks, void* stream,

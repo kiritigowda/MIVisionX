@@ -28,6 +28,11 @@ THE SOFTWARE.
 //               stores cover XT adjacent channels. The radix-2 stages run in groups of up to 4 in
 //               registers (one shared-memory exchange per group, not per stage); the first group
 //               reads the cube directly and the last one writes it.
+//               With a workspace (two passes): XT = 1, so a work item reads ROWS consecutive
+//               ranges, and the last group writes rows T[rx][range][bin] (contiguous bins); a tiled
+//               transpose (16 channels x 64 bins) then writes D. The cube reads and the D writes
+//               are then contiguous, which the single pass cannot have at once (its reads and
+//               writes want different tile shapes); single-pass relies on the caches.
 // Beamforming : a workgroup walks work items of max(1, 2048/(E*C)) cells (range, velocity); the
 //               virtual arrays are gathered (from the Doppler cube via the DDMA table, or from a
 //               mapped cube) in bit-reversed order, E*FFT-C per cell (radix-2 stages in register
@@ -131,7 +136,7 @@ struct DopplerTile {
     static constexpr int SWZ = std::min(N, 8) - 1;
 };
 
-template <int LOG2N, int IN, int OUT, int S0, int G, bool FIRST, bool LAST>
+template <int LOG2N, int IN, int OUT, int S0, int G, bool FIRST, bool LAST, bool TMP>
 __device__ __forceinline__ void doppler_group(float2* __restrict__ buf, const Word<IN>* __restrict__ in,
                                               Word<OUT>* __restrict__ out, const float* __restrict__ window, int x0,
                                               int r0, int rt_log, int RX, int R) {
@@ -139,7 +144,8 @@ __device__ __forceinline__ void doppler_group(float2* __restrict__ buf, const Wo
     constexpr int N = T::N, ROWS = T::ROWS, M = 1 << G, H = 1 << S0, PER_ROW = N / M;
     // The first and last groups touch global memory: consecutive threads take consecutive rows
     // (adjacent ranges / channels). The others take consecutive butterfly groups of one row.
-    constexpr bool ROW_INNER = FIRST || LAST;
+    // TMP: the last group writes rows T[x][r][bin] (contiguous bins), so it walks bins.
+    constexpr bool ROW_INNER = FIRST || (LAST && !TMP);
     for (int w = threadIdx.x; w < ROWS * PER_ROW; w += kThreads) {
         const int rr = ROW_INNER ? w % ROWS : w / PER_ROW, g = ROW_INNER ? w / ROWS : w % PER_ROW;
         const int j0 = g & (H - 1), base = (g >> S0) * H * M + j0;
@@ -178,7 +184,10 @@ __device__ __forceinline__ void doppler_group(float2* __restrict__ buf, const Wo
             const int p = base + m * H;
             if constexpr (LAST) {
                 constexpr float scale = 1.0f / (float)N;
-                if (r < R) out[((size_t)r * N + p) * RX + x] = pack<OUT>(e[m].x * scale, e[m].y * scale);
+                if (r < R) {
+                    const size_t o = TMP ? ((size_t)x * R + r) * N + p : ((size_t)r * N + p) * RX + x;
+                    out[o] = pack<OUT>(e[m].x * scale, e[m].y * scale);
+                }
             } else {
                 row[p ^ swz] = e[m];
             }
@@ -187,7 +196,7 @@ __device__ __forceinline__ void doppler_group(float2* __restrict__ buf, const Wo
     __syncthreads();
 }
 
-template <int LOG2N, int IN, int OUT, int GI>
+template <int LOG2N, int IN, int OUT, bool TMP, int GI>
 __device__ __forceinline__ void doppler_groups(float2* buf, const Word<IN>* in, Word<OUT>* out, const float* window,
                                                int x0, int r0, int rt_log, int RX, int R) {
     constexpr int NG = DopplerTile<LOG2N>::NG;
@@ -195,13 +204,13 @@ __device__ __forceinline__ void doppler_groups(float2* buf, const Word<IN>* in, 
         // LOG2N stages split as evenly as possible, larger groups first.
         constexpr int base = LOG2N / NG, extra = LOG2N % NG;
         constexpr int G = base + (GI < extra ? 1 : 0), S0 = GI * base + (GI < extra ? GI : extra);
-        doppler_group<LOG2N, IN, OUT, S0, G, GI == 0, GI == NG - 1>(buf, in, out, window, x0, r0, rt_log, RX, R);
-        doppler_groups<LOG2N, IN, OUT, GI + 1>(buf, in, out, window, x0, r0, rt_log, RX, R);
+        doppler_group<LOG2N, IN, OUT, S0, G, GI == 0, GI == NG - 1, TMP>(buf, in, out, window, x0, r0, rt_log, RX, R);
+        doppler_groups<LOG2N, IN, OUT, TMP, GI + 1>(buf, in, out, window, x0, r0, rt_log, RX, R);
     }
 }
 
 // Work item = XT = 2^xt_log channels x RT = ROWS / XT ranges; rtiles = ceil(R / RT).
-template <int LOG2N, int IN, int OUT>
+template <int LOG2N, int IN, int OUT, bool TMP>
 __global__ __launch_bounds__(kThreads) void doppler_kernel(const void* __restrict__ in_, void* __restrict__ out_,
                                                            const float* __restrict__ window, int RX, int R,
                                                            int xt_log, int rtiles) {
@@ -212,7 +221,33 @@ __global__ __launch_bounds__(kThreads) void doppler_kernel(const void* __restric
     const int rt_log = T::LOG2ROWS - xt_log, total_items = (RX >> xt_log) * rtiles;
     for (int item = blockIdx.x; item < total_items; item += gridDim.x) {
         const int x0 = (item / rtiles) << xt_log, r0 = (item % rtiles) << rt_log;
-        doppler_groups<LOG2N, IN, OUT, 0>(buf, in, out, window, x0, r0, rt_log, RX, R);
+        doppler_groups<LOG2N, IN, OUT, TMP, 0>(buf, in, out, window, x0, r0, rt_log, RX, R);
+    }
+}
+
+// T[x][r][bin] -> D[r][bin][x] (words of the output type): tiles of 16 channels x 64 bins through
+// shared memory, so both the reads (bins) and the writes (channels, then bins) are contiguous.
+template <class WD>
+__global__ __launch_bounds__(kThreads) void doppler_transpose_kernel(const WD* __restrict__ t, WD* __restrict__ d,
+                                                                     int N, int RX, int R) {
+    constexpr int TX = 16, TB = 64;
+    __shared__ WD tile[TX][TB + 1];
+    const int bt = (N + TB - 1) / TB, xtl = (RX + TX - 1) / TX;
+    const long total = (long)R * bt * xtl;
+    for (long item = blockIdx.x; item < total; item += gridDim.x) {
+        const int r = (int)(item / ((long)bt * xtl)), rem = (int)(item % ((long)bt * xtl));
+        const int b0 = (rem % bt) * TB, x0 = (rem / bt) * TX;
+        for (int i = threadIdx.x; i < TX * TB; i += kThreads) {
+            const int xi = i / TB, bi = i % TB, x = x0 + xi, b = b0 + bi;
+            if (x < RX && b < N) tile[xi][bi] = t[((size_t)x * R + r) * N + b];
+        }
+        __syncthreads();
+        const int xn = min(TX, RX - x0);
+        for (int i = threadIdx.x; i < TB * xn; i += kThreads) {
+            const int bi = i / xn, xi = i % xn, b = b0 + bi;
+            if (b < N) d[((size_t)r * N + b) * RX + x0 + xi] = tile[xi][bi];
+        }
+        __syncthreads();
     }
 }
 
@@ -474,22 +509,46 @@ int launch_beamform(const void* d_in, void* d_out, const Shape& sh, const int16_
 
 }  // namespace
 
+size_t hip_doppler_workspace_bytes(int chirps, int rx, int ranges, IoTypes io) {
+    return (size_t)chirps * rx * ranges * 2 * data_type_size(io.out);
+}
+
+bool hip_doppler_two_pass_preferred(int chirps, int, int, IoTypes) {
+    // Measured (N = 512..2048, 16 RX, 512 / 4096 ranges, int16 / float32): on an integrated GPU
+    // (gfx1151) the two passes are 1.3-3.7x faster at every size; on an RX 7900 XT (80 MB Infinity
+    // Cache) the single pass is faster up to 1024 chirps and the two passes from 2048 (1.3-1.8x),
+    // where a single-pass work item holds only one range bin per channel.
+    int dev = 0, integrated = 0;
+    if (hipGetDevice(&dev) != hipSuccess ||
+        hipDeviceGetAttribute(&integrated, hipDeviceAttributeIntegrated, dev) != hipSuccess)
+        integrated = 0;
+    return integrated || chirps >= 2048;
+}
+
 int hip_doppler_fft(const void* d_in, void* d_out, int chirps, int rx, int ranges, const float* d_window,
-                    int num_blocks, void* stream, IoTypes io) {
+                    int num_blocks, void* stream, IoTypes io, void* d_work) {
     if (init_twiddles()) return -1;
     const int log2n = log2i(chirps);
     if (chirps < 2 || chirps > kMaxFft || (1 << log2n) != chirps || rx < 1 || ranges < 1) return -1;
+    const bool two_pass = d_work != nullptr;
     const int rows = std::min(64, kDopplerComplex / chirps);
-    const int xt = std::min(rows, rx % 4 == 0 ? 4 : rx % 2 == 0 ? 2 : 1);  // channels per work item
+    // Channels per work item. Two-pass: one, so the rows of a work item are consecutive ranges
+    // (contiguous cube reads); the transpose pass makes the D writes contiguous.
+    const int xt = two_pass ? 1 : std::min(rows, rx % 4 == 0 ? 4 : rx % 2 == 0 ? 2 : 1);
     const int xt_log = log2i(xt), rt = rows / xt, rtiles = (ranges + rt - 1) / rt;
     const int blocks = resolve_blocks(num_blocks, (long)(rx / xt) * rtiles);
     auto st = (hipStream_t)stream;
+    void* dst = two_pass ? d_work : d_out;
     with_types(io, [&](auto I, auto O) {
         constexpr int IN = decltype(I)::value, OUT = decltype(O)::value;
-#define RLS_LAUNCH_DOPPLER(L)                                                                                \
-    case L:                                                                                                   \
-        hipLaunchKernelGGL((doppler_kernel<L, IN, OUT>), dim3(blocks), dim3(kThreads), 0, st, d_in, d_out,    \
-                           d_window, rx, ranges, xt_log, rtiles);                                             \
+#define RLS_LAUNCH_DOPPLER(L)                                                                                       \
+    case L:                                                                                                          \
+        if (two_pass)                                                                                                \
+            hipLaunchKernelGGL((doppler_kernel<L, IN, OUT, true>), dim3(blocks), dim3(kThreads), 0, st, d_in, dst,   \
+                               d_window, rx, ranges, xt_log, rtiles);                                                \
+        else                                                                                                         \
+            hipLaunchKernelGGL((doppler_kernel<L, IN, OUT, false>), dim3(blocks), dim3(kThreads), 0, st, d_in, dst,  \
+                               d_window, rx, ranges, xt_log, rtiles);                                                \
         break
         switch (log2n) {
             RLS_LAUNCH_DOPPLER(1); RLS_LAUNCH_DOPPLER(2); RLS_LAUNCH_DOPPLER(3); RLS_LAUNCH_DOPPLER(4);
@@ -497,6 +556,12 @@ int hip_doppler_fft(const void* d_in, void* d_out, int chirps, int rx, int range
             RLS_LAUNCH_DOPPLER(9); RLS_LAUNCH_DOPPLER(10); RLS_LAUNCH_DOPPLER(11); RLS_LAUNCH_DOPPLER(12);
         }
 #undef RLS_LAUNCH_DOPPLER
+        if (two_pass) {
+            using WD = Word<OUT>;
+            const long items = (long)ranges * ((chirps + 63) / 64) * ((rx + 15) / 16);
+            hipLaunchKernelGGL((doppler_transpose_kernel<WD>), dim3(resolve_blocks(0, items)), dim3(kThreads), 0, st,
+                               (const WD*)d_work, (WD*)d_out, chirps, rx, ranges);
+        }
     });
     RLS_HIP_CHECK(hipGetLastError());
     return 0;

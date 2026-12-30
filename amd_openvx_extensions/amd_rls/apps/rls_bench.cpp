@@ -62,6 +62,15 @@ static double value(const std::vector<int32_t>& b, size_t i, DataType t) {
 
 int main(int argc, char** argv) {
     IoTypes io;
+    // HIP Doppler FFT form: the device's preferred one, or forced with --single-pass / --two-pass.
+    int doppler_pass = 0;
+    for (int i = 1; i < argc; ++i)
+        if (!strcmp(argv[i], "--single-pass") || !strcmp(argv[i], "--two-pass")) {
+            doppler_pass = argv[i][2] == 's' ? 1 : 2;
+            for (int j = i; j + 1 < argc; ++j) argv[j] = argv[j + 1];
+            --argc;
+            --i;
+        }
     for (int i = 1; i < argc; ++i)
         if (!strncmp(argv[i], "--io=", 5)) {
             const std::string v = argv[i] + 5;
@@ -80,7 +89,7 @@ int main(int argc, char** argv) {
         }
     if (argc < 3) {
         fprintf(stderr, "usage: %s <doppler|map|beamform|fused> <cpu|hip> [mode] [frames] [workers] [N RX TX R E] "
-                "[--io=<i16|f16|i32|f32>:<i16|f16|i32|f32>]\n",
+                "[--io=<i16|f16|i32|f32>:<i16|f16|i32|f32>] [--single-pass|--two-pass]\n",
                 argv[0]);
         return 2;
     }
@@ -128,16 +137,20 @@ int main(int argc, char** argv) {
     std::function<int()> step = [&] { run_cpu(out, workers); return 0; };
 #if ENABLE_HIP
     int16_t *d_in = nullptr, *d_out = nullptr, *d_lut = nullptr;
+    void* d_work = nullptr;
     if (hip) {
         if (hipMalloc((void**)&d_in, in_bytes) || hipMalloc((void**)&d_out, out_bytes) ||
             hipMalloc((void**)&d_lut, lut.size() * 2) ||
+            (op == "doppler" &&
+             (doppler_pass ? doppler_pass == 2 : hip_doppler_two_pass_preferred(s.chirps, s.rx, s.ranges, io)) &&
+             hipMalloc(&d_work, hip_doppler_workspace_bytes(s.chirps, s.rx, s.ranges, io))) ||
             hipMemcpy(d_in, in.data(), in_bytes, hipMemcpyHostToDevice) ||
             hipMemcpy(d_lut, lut.data(), lut.size() * 2, hipMemcpyHostToDevice))
             return 1;
         step = [&] {
             int rc;
             if (op == "doppler")
-                rc = hip_doppler_fft(d_in, d_out, s.chirps, s.rx, s.ranges, nullptr, workers, nullptr, io);
+                rc = hip_doppler_fft(d_in, d_out, s.chirps, s.rx, s.ranges, nullptr, workers, nullptr, io, d_work);
             else if (op == "map") rc = hip_ddma_map(d_in, d_out, s, d_lut, h, nullptr, io);
             else if (op == "beamform") rc = hip_beamform_fft(d_in, d_out, s, mode, workers, nullptr, io);
             else rc = hip_ddma_beamform(d_in, d_out, s, d_lut, h, mode, workers, nullptr, io);
@@ -168,8 +181,9 @@ int main(int argc, char** argv) {
         double maxe = 0;
         for (size_t i = 0; i < out_n; ++i)
             maxe = std::max(maxe, std::fabs(value(out, i, io.out) - value(ref, i, io.out)));
+        if (op == "doppler") printf("HIP Doppler FFT: %s\n", d_work ? "two passes (workspace)" : "single pass");
         printf("HIP vs CPU: max |diff| %g\n", maxe);
-        (void)hipFree(d_in); (void)hipFree(d_out); (void)hipFree(d_lut);
+        (void)hipFree(d_in); (void)hipFree(d_out); (void)hipFree(d_lut); (void)hipFree(d_work);
         return maxe <= 1 ? 0 : 1;
     }
 #endif

@@ -108,6 +108,21 @@ All CPU paths and the HIP path give bit-identical results for every type combina
 the same twiddle table and butterfly order, and both are built without fused multiply-add
 (`-ffp-contract=off`).
 
+The HIP Doppler FFT has two forms with identical results. The single pass reads the cube with
+strides and writes `[range][bin][rx]` directly; it relies on the GPU caches to absorb the strided
+accesses. The two-pass form works like the CPU: the FFT reads runs of consecutive range bins and
+writes each FFT row contiguously to a workspace (the size of the output cube), then a tiled
+transpose writes the Doppler cube with contiguous channels. The Doppler node picks the faster form
+for the device when the graph is verified (`hip_doppler_two_pass_preferred`) and allocates the
+workspace only then:
+
+| GPU | 512-1024 chirps | 2048 chirps |
+|-----|-----------------|-------------|
+| Integrated (Radeon 8060S, gfx1151) | two passes, 1.3-3.5x faster | two passes, 2.0-3.7x faster |
+| Discrete (RX 7900 XT, gfx1100, 80 MB Infinity Cache) | single pass (two passes: 0.5-0.9x at 512 ranges) | two passes, 1.3-1.8x faster |
+
+(16 RX, 512 and 4096 ranges, int16 / float32 / int16 -> float32 cubes.)
+
 The kernels have been validated against independent reference golden data for a 16 TX x 16 RX
 radar (1024 chirps, 512 range bins, 4 x 64 array) over five velocity hypotheses:
 
@@ -198,7 +213,7 @@ for `GPU_TARGETS` when the backend is `HIP`; otherwise only the CPU path is buil
 | `rls_compute_test` | CPU kernels against a double-precision DFT model over several array configurations; chain == fused == multithreaded; every SIMD path bit-identical to the scalar reference for all 16 int16 / fp16 / int32 / float32 type combinations; input and output type conversions; float32, int32 and fp16 accuracy; shape and map validation |
 | `rls_test_vx [cpu\|gpu]` | Loads the module through OpenVX and runs a graph with virtual intermediates (chain and fused, window, custom map, negative hypothesis), then with fp16 tensors and with float32 / int32 tensors; every output must equal the CPU compute API exactly, on either affinity. Also checks validator rejections and load / unload / reload |
 | `rls_bench` | Per-kernel latency on the CPU or HIP with device-resident buffers. HIP results are compared with the CPU |
-| `rls_accuracy` | Every kernel and type combination against exact double-precision results on a synthetic scene or a raw int16 cube (`--input=raw.bin`): integer outputs equal the rounded exact value except at .5 ties, float outputs within rounding error, beam peaks in the same cell. HIP must equal the CPU bit for bit. `--golden=<prefix>` also compares the int16 pipeline with reference files `<prefix>_doppler.bin`, `_bf.bin`, `_bf1d.bin` |
+| `rls_accuracy` | Every kernel and type combination against exact double-precision results on a synthetic scene or a raw int16 cube (`--input=raw.bin`): integer outputs equal the rounded exact value except at .5 ties, float outputs within rounding error, beam peaks in the same cell. HIP must equal the CPU bit for bit (the Doppler FFT in both its single- and two-pass forms). `--golden=<prefix>` also compares the int16 pipeline with reference files `<prefix>_doppler.bin`, `_bf.bin`, `_bf1d.bin` |
 | `rls_frame_bench` | Frame-level performance: GPU time per operation and type, host <-> device copies, single-frame latency, a pipelined upload / compute / download frame rate (and how many sensors one GPU serves at 20 / 30 frames/s), and the CPU frame time timed as a frame sequence |
 
 ```shell
@@ -208,6 +223,7 @@ make -j$(nproc)
 LD_LIBRARY_PATH=$PWD/lib ./bin/rls_test_vx gpu
 ./bin/rls_bench fused hip 1 100     # <doppler|map|beamform|fused> <cpu|hip> [mode] [frames] [workers] [N RX TX R E]
 ./bin/rls_bench fused hip --io=f32:f32   # input:output types: i16, f16, i32 or f32 (default i16:i16)
+./bin/rls_bench doppler hip --two-pass   # force the HIP Doppler form: --single-pass or --two-pass (default: the device's preferred one)
 ./bin/rls_accuracy                  # [--shape=N,RX,TX,R,E] [--h=H] [--input=raw.bin] [--golden=prefix]
 ./bin/rls_frame_bench               # [--shape=N,RX,TX,R,E] [--frames=F]
 ```

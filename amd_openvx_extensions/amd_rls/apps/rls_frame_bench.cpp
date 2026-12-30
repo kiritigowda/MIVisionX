@@ -111,6 +111,10 @@ static void gpu_sections(const Shape& s, int H, const std::vector<int16_t>& lut,
     CHECK(hipMalloc(&d_arr, na * 4));
     CHECK(hipMalloc(&d_out, na * 4));
     CHECK(hipMalloc((void**)&d_lut, lut.size() * 2));
+    void* d_work;  // two-pass Doppler workspace, sized for the largest output type; one stream at a time uses it
+    CHECK(hipMalloc(&d_work, hip_doppler_workspace_bytes(N, RX, R, {DATA_INT16, DATA_FLOAT32})));
+    // The device's preferred Doppler form (two passes: with the workspace).
+    auto work = [&](IoTypes io) { return hip_doppler_two_pass_preferred(N, RX, R, io) ? d_work : nullptr; };
     CHECK(hipMemcpy(d_lut, lut.data(), lut.size() * 2, hipMemcpyHostToDevice));
     CHECK(hipMemcpy(d_in, host_in.data(), n * 4, hipMemcpyHostToDevice));
     hipStream_t st;
@@ -125,7 +129,9 @@ static void gpu_sections(const Shape& s, int H, const std::vector<int16_t>& lut,
         std::function<int(IoTypes)> f;
     };
     const Op ops[] = {
-        {"Doppler FFT", [&](IoTypes io) { return hip_doppler_fft(d_in, d_dop, N, RX, R, nullptr, 0, st, io); }},
+        {"Doppler FFT", [&](IoTypes io) { return hip_doppler_fft(d_in, d_dop, N, RX, R, nullptr, 0, st, io, work(io)); }},
+        {"Doppler FFT (single pass)", [&](IoTypes io) { return hip_doppler_fft(d_in, d_dop, N, RX, R, nullptr, 0, st, io); }},
+        {"Doppler FFT (two passes)", [&](IoTypes io) { return hip_doppler_fft(d_in, d_dop, N, RX, R, nullptr, 0, st, io, d_work); }},
         {"DDMA map", [&](IoTypes io) { return hip_ddma_map(d_dop, d_arr, s, d_lut, H, st, io); }},
         {"beamform az", [&](IoTypes io) { return hip_beamform_fft(d_arr, d_out, s, BEAMFORM_AZIMUTH, 0, st, io); }},
         {"beamform az+el", [&](IoTypes io) { return hip_beamform_fft(d_arr, d_out, s, BEAMFORM_AZIMUTH_ELEVATION, 0, st, io); }},
@@ -142,7 +148,7 @@ static void gpu_sections(const Shape& s, int H, const std::vector<int16_t>& lut,
     for (const auto& x : kIo) {
         const IoTypes io = x.io;
         printf(" %8.3f", gpu_ms(st, [&] {
-            ok(hip_doppler_fft(d_in, d_dop, N, RX, R, nullptr, 0, st, io));
+            ok(hip_doppler_fft(d_in, d_dop, N, RX, R, nullptr, 0, st, io, work(io)));
             ok(hip_ddma_beamform(d_dop, d_out, s, d_lut, H, BEAMFORM_AZIMUTH_ELEVATION, 0, st, {io.out, io.out}));
         }, iters));
     }
@@ -171,7 +177,7 @@ static void gpu_sections(const Shape& s, int H, const std::vector<int16_t>& lut,
         const size_t ib = n * data_type_size(io.in), ob = na * data_type_size(io.out);
         auto frame = [&] {
             CHECK(hipMemcpyAsync(d_in, h_in, ib, hipMemcpyHostToDevice, st));
-            ok(hip_doppler_fft(d_in, d_dop, N, RX, R, nullptr, 0, st, io));
+            ok(hip_doppler_fft(d_in, d_dop, N, RX, R, nullptr, 0, st, io, work(io)));
             ok(hip_ddma_beamform(d_dop, d_out, s, d_lut, H, BEAMFORM_AZIMUTH_ELEVATION, 0, st, {io.out, io.out}));
             CHECK(hipMemcpyAsync(h_out, d_out, ob, hipMemcpyDeviceToHost, st));
         };
@@ -219,7 +225,7 @@ static void gpu_sections(const Shape& s, int H, const std::vector<int16_t>& lut,
             CHECK(hipEventRecord(uploaded[j], up));
             CHECK(hipStreamWaitEvent(comp, uploaded[j], 0));
             CHECK(hipStreamWaitEvent(comp, downloaded[j], 0));  // output buffer already copied out
-            ok(hip_doppler_fft(di[j], dd[j], N, RX, R, nullptr, 0, comp, io));
+            ok(hip_doppler_fft(di[j], dd[j], N, RX, R, nullptr, 0, comp, io, work(io)));
             CHECK(hipEventRecord(consumed[j], comp));
             ok(hip_ddma_beamform(dd[j], dob[j], s, d_lut, H, BEAMFORM_AZIMUTH_ELEVATION, 0, comp, {io.out, io.out}));
             CHECK(hipEventRecord(computed[j], comp));

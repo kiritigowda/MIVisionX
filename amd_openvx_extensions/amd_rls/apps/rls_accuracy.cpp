@@ -296,9 +296,10 @@ int main(int argc, char** argv) {
     }
     const std::vector<double> exact_dop = exact_doppler(s, inputs[DATA_INT16], DATA_INT16);
 #if ENABLE_HIP
-    void *d_in = nullptr, *d_dop = nullptr, *d_out = nullptr;
+    void *d_in = nullptr, *d_dop = nullptr, *d_out = nullptr, *d_work = nullptr;
     int16_t* d_lut = nullptr;
     bool hip_ok = hipMalloc(&d_in, n * 4) == hipSuccess && hipMalloc(&d_dop, n * 4) == hipSuccess &&
+                  hipMalloc(&d_work, n * 4) == hipSuccess &&  // two-pass Doppler workspace (largest type)
                   hipMalloc(&d_out, na * 4) == hipSuccess && hipMalloc((void**)&d_lut, lut.size() * 2) == hipSuccess &&
                   hipMemcpy(d_lut, lut.data(), lut.size() * 2, hipMemcpyHostToDevice) == hipSuccess;
     if (!hip_ok) printf("HIP unavailable: CPU only\n");
@@ -326,16 +327,21 @@ int main(int argc, char** argv) {
         printf("  CPU beams az       %s\n", check(bf1d, c.out, xa, true).c_str());
 #if ENABLE_HIP
         if (hip_ok) {
-            Buf hd(n), hb(na), ha(na);
+            Buf hd(n), hd1(n), hb(na), ha(na);
             const size_t ib = n * data_type_size(c.in), mb = n * data_type_size(c.mid), ob = na * data_type_size(c.out);
+            // Doppler both ways: single pass (hd1), then two passes with the workspace (hd, used below).
             bool ran = hipMemcpy(d_in, inputs[c.in].data(), ib, hipMemcpyHostToDevice) == hipSuccess &&
                        !hip_doppler_fft(d_in, d_dop, s.chirps, s.rx, s.ranges, nullptr, 0, nullptr, {c.in, c.mid}) &&
+                       hipMemcpy(hd1.data(), d_dop, mb, hipMemcpyDeviceToHost) == hipSuccess &&
+                       !hip_doppler_fft(d_in, d_dop, s.chirps, s.rx, s.ranges, nullptr, 0, nullptr, {c.in, c.mid},
+                                        d_work) &&
                        hipMemcpy(hd.data(), d_dop, mb, hipMemcpyDeviceToHost) == hipSuccess &&
                        !hip_ddma_beamform(d_dop, d_out, s, d_lut, h, BEAMFORM_AZIMUTH_ELEVATION, 0, nullptr, {c.mid, c.out}) &&
                        hipMemcpy(hb.data(), d_out, ob, hipMemcpyDeviceToHost) == hipSuccess &&
                        !hip_ddma_beamform(d_dop, d_out, s, d_lut, h, BEAMFORM_AZIMUTH, 0, nullptr, {c.mid, c.out}) &&
                        hipMemcpy(ha.data(), d_out, ob, hipMemcpyDeviceToHost) == hipSuccess;
-            const bool same = ran && !memcmp(hd.data(), dop.data(), mb) && !memcmp(hb.data(), bf.data(), ob) &&
+            const bool same = ran && !memcmp(hd.data(), dop.data(), mb) && !memcmp(hd1.data(), dop.data(), mb) &&
+                              !memcmp(hb.data(), bf.data(), ob) &&
                               !memcmp(ha.data(), bf1d.data(), ob);
             if (!same) ++g_failures;
             printf("  HIP                %s\n", same ? "ok    bit-identical to the CPU" : ran ? "FAIL  differs from the CPU" : "FAIL  HIP error");
@@ -372,6 +378,7 @@ int main(int argc, char** argv) {
 #if ENABLE_HIP
     if (d_in) (void)hipFree(d_in);
     if (d_dop) (void)hipFree(d_dop);
+    if (d_work) (void)hipFree(d_work);
     if (d_out) (void)hipFree(d_out);
     if (d_lut) (void)hipFree(d_lut);
 #endif

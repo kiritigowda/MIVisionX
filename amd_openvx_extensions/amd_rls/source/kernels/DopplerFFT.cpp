@@ -23,6 +23,10 @@ THE SOFTWARE.
 // org.rls.DopplerFFT: raw cube {2, R, RX, N} -> Doppler cube {2, RX, N, R}, optional window {N}.
 #include "internal_rls.h"
 
+#if ENABLE_HIP
+#include <hip/hip_runtime.h>
+#endif
+
 namespace rls {
 namespace {
 
@@ -30,6 +34,13 @@ struct DopplerLocalData {
     NodeExec exec;
     int chirps, rx, ranges;
     IoTypes io;
+    void* work = nullptr;  // GPU: two-pass workspace of hip_doppler_workspace_bytes()
+
+    ~DopplerLocalData() {
+#if ENABLE_HIP
+        if (work) (void)hipFree(work);
+#endif
+    }
 };
 
 vx_status VX_CALLBACK validateDopplerFFT(vx_node node, const vx_reference p[], vx_uint32 num, vx_meta_format meta[]) {
@@ -55,6 +66,16 @@ vx_status VX_CALLBACK initializeDopplerFFT(vx_node node, const vx_reference p[],
     data->chirps = (int)in.dims[3];
     data->io = io_types(p[0], p[1]);
     vx_status s = query_node_exec(node, data->exec);
+#if ENABLE_HIP
+    // GPU: a workspace selects the two-pass Doppler FFT (contiguous cube reads and D writes), used
+    // where it is the faster form. Without it (or on allocation failure) the single pass gives the
+    // same results.
+    if (s == VX_SUCCESS && data->exec.gpu &&
+        hip_doppler_two_pass_preferred(data->chirps, data->rx, data->ranges, data->io) &&
+        hipMalloc(&data->work, hip_doppler_workspace_bytes(data->chirps, data->rx, data->ranges, data->io)) !=
+            hipSuccess)
+        data->work = nullptr;
+#endif
     if (s == VX_SUCCESS) s = vxSetNodeAttribute(node, VX_NODE_LOCAL_DATA_PTR, &data, sizeof(data));
     if (s != VX_SUCCESS) delete data;
     return s;
@@ -69,7 +90,8 @@ vx_status VX_CALLBACK processDopplerFFT(vx_node node, const vx_reference p[], vx
     auto window = (const float*)tensor_data(p[2], data->exec);
     if (!in || !out || (p[2] && !window)) return VX_ERROR_INVALID_REFERENCE;
     if (data->exec.gpu)
-        return hip_doppler_fft(in, out, data->chirps, data->rx, data->ranges, window, 0, data->exec.stream, data->io)
+        return hip_doppler_fft(in, out, data->chirps, data->rx, data->ranges, window, 0, data->exec.stream, data->io,
+                               data->work)
                    ? VX_FAILURE
                    : VX_SUCCESS;
     doppler_fft_cpu(in, out, data->chirps, data->rx, data->ranges, window, data->exec.cpu_threads, data->io);
