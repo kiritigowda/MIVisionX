@@ -76,6 +76,13 @@ Default install prefix: `${ROCM_PATH}` (defaults to `/opt/rocm`).
 - Libraries go to `build/lib/` (`libopenvx.so`, `libvxu.so`, `libvx_rpp.so`, `libvx_rls.so`)
 - Binaries go to `build/bin/` (`runvx`)
 
+## Code Coverage
+
+The `code-coverage` skill (`.agent/skills/code-coverage/SKILL.md`) builds with `-DCODE_COVERAGE=ON`, runs the CTS, ctest and
+`tests/openvx_api_tests/coverage_extended` on the CPU and GPU targets, and reports `libopenvx.so` + `libvxu.so` coverage
+with `llvm-cov` (reference: 90.15% lines, 96.33% functions on `develop` b6943fa, HIP, gfx1100).
+Skills live under `.agent/skills/`; tools that do not discover that directory should read the `SKILL.md` directly.
+
 ## OpenVX Conformance Tests
 
 The Khronos OpenVX CTS is cloned from `https://github.com/KhronosGroup/OpenVX-cts.git` (branch `openvx_1.3.2`).
