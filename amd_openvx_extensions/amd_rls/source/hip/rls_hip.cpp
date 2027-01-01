@@ -455,6 +455,108 @@ int resolve_blocks(int requested, long items) {
     return (int)std::max<long>(1, std::min<long>(items, (long)cus * 8));
 }
 
+// If stream is non-null, return it. Otherwise return a cached per-process default stream that
+// honors MIVISIONX_HIP_CU_COUNT the same way the OpenVX graph scheduler does. This lets the RLS
+// compute API (used by rls_bench, rls_frame_bench, and other direct callers) respect the same
+// CU-limiting env var as graph-scheduled RLS kernels.
+//
+// The cached stream is recreated if the active HIP device changes, so multi-GPU callers that
+// switch devices still get a stream tied to the current device. Failures are logged to stderr.
+struct rls_hip_stream {
+    hipStream_t stream = nullptr;
+    int device = -1;
+    bool limited = false;
+};
+
+static hipStream_t create_cu_limited_stream(const char* env, int dev) {
+    char* end_ptr = nullptr;
+    const long requested_cu = std::strtol(env, &end_ptr, 10);
+    if (end_ptr == env || *end_ptr != '\0' || requested_cu <= 0) {
+        std::fprintf(stderr, "vx_rls: ignoring malformed MIVISIONX_HIP_CU_COUNT='%s'\n", env);
+        return nullptr;
+    }
+
+    hipDeviceProp_t prop;
+    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
+        std::fprintf(stderr, "vx_rls: hipGetDeviceProperties failed for device %d\n", dev);
+        return nullptr;
+    }
+
+    int max_mask_bits = prop.multiProcessorCount;
+    if (max_mask_bits <= 0) {
+        std::fprintf(stderr, "vx_rls: device %d reports invalid multiProcessorCount\n", dev);
+        return nullptr;
+    }
+
+    bool wgp_mode = (prop.major >= 10);
+    if (wgp_mode) {
+        const char* wgp_env = std::getenv("GPU_ENABLE_WGP_MODE");
+        if (wgp_env && wgp_env[0]) wgp_mode = (wgp_env[0] != '0');
+    }
+
+    long requested_mask_bits = wgp_mode ? (requested_cu / 2) + (requested_cu % 2 ? 1 : 0) : requested_cu;
+    if (requested_mask_bits < 1) requested_mask_bits = 1;
+    if (requested_mask_bits > max_mask_bits) requested_mask_bits = max_mask_bits;
+
+    size_t mask_words = (max_mask_bits + 31) / 32;
+    std::vector<uint32_t> cu_mask(mask_words, 0);
+    for (int i = 0; i < requested_mask_bits; ++i) cu_mask[i / 32] |= (1u << (i % 32));
+
+    long actual_cu = wgp_mode ? requested_mask_bits * 2 : requested_mask_bits;
+    hipStream_t s;
+    hipError_t err = hipExtStreamCreateWithCUMask(&s, mask_words, cu_mask.data());
+    if (err != hipSuccess) {
+        std::fprintf(stderr,
+                     "vx_rls: hipExtStreamCreateWithCUMask failed on device %d (%s); falling back to all CUs.\n",
+                     dev, hipGetErrorString(err));
+        return nullptr;
+    }
+    std::fprintf(stderr,
+                 "vx_rls: limiting HIP compute stream on device %d to %ld CUs (%ld mask bits) out of %d mask bits\n",
+                 dev, actual_cu, requested_mask_bits, max_mask_bits);
+    return s;
+}
+
+static hipStream_t get_rls_hip_stream(void* stream) {
+    if (stream) return (hipStream_t)stream;
+
+    static rls_hip_stream cached;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) {
+        std::fprintf(stderr, "vx_rls: hipGetDevice failed; using caller-provided stream is required\n");
+        return nullptr;
+    }
+
+    if (cached.stream != nullptr && cached.device == dev) return cached.stream;
+
+    const char* env = std::getenv("MIVISIONX_HIP_CU_COUNT");
+    hipStream_t s = nullptr;
+    if (env && env[0]) {
+        s = create_cu_limited_stream(env, dev);
+        cached.limited = (s != nullptr);
+    }
+    if (!s) {
+        if (hipStreamCreate(&s) != hipSuccess) {
+            std::fprintf(stderr, "vx_rls: hipStreamCreate failed for device %d\n", dev);
+            cached.stream = nullptr;
+            cached.device = -1;
+            cached.limited = false;
+            return nullptr;
+        }
+        cached.limited = false;
+    }
+
+    // Destroy any previously cached stream for a different device before replacing it.
+    if (cached.stream && cached.device != dev) {
+        if (hipStreamDestroy(cached.stream) != hipSuccess) {
+            std::fprintf(stderr, "vx_rls: hipStreamDestroy failed for previous device %d stream\n", cached.device);
+        }
+    }
+    cached.stream = s;
+    cached.device = dev;
+    return cached.stream;
+}
+
 // Calls f(std::integral_constant<int, IN>, std::integral_constant<int, OUT>) for the runtime
 // types (16 combinations).
 template <int IN, class F>
@@ -487,7 +589,7 @@ int launch_beamform(const void* d_in, void* d_out, const Shape& sh, const int16_
     const int log2C = log2i(sh.cols);
     const void* in = d_in;
     void* out = d_out;
-    auto st = (hipStream_t)stream;
+    auto st = get_rls_hip_stream(stream);
     if (sh.rows < 1 || sh.rows > 16 || (sh.rows & (sh.rows - 1))) return -1;
     with_types(io, [&](auto I, auto O) {
         constexpr int IN = decltype(I)::value, OUT = decltype(O)::value;
@@ -537,7 +639,7 @@ int hip_doppler_fft(const void* d_in, void* d_out, int chirps, int rx, int range
     const int xt = two_pass ? 1 : std::min(rows, rx % 4 == 0 ? 4 : rx % 2 == 0 ? 2 : 1);
     const int xt_log = log2i(xt), rt = rows / xt, rtiles = (ranges + rt - 1) / rt;
     const int blocks = resolve_blocks(num_blocks, (long)(rx / xt) * rtiles);
-    auto st = (hipStream_t)stream;
+    auto st = get_rls_hip_stream(stream);
     void* dst = two_pass ? d_work : d_out;
     with_types(io, [&](auto I, auto O) {
         constexpr int IN = decltype(I)::value, OUT = decltype(O)::value;
@@ -572,7 +674,7 @@ int hip_ddma_map(const void* d_in, void* d_out, const Shape& s, const int16_t* d
     const int blocks = resolve_blocks(0, (long)((total + kThreads - 1) / kThreads));
     with_types(io, [&](auto I, auto O) {
         hipLaunchKernelGGL((ddma_map_kernel<decltype(I)::value, decltype(O)::value>), dim3(blocks), dim3(kThreads), 0,
-                           (hipStream_t)stream, d_in, d_out, d_lut, s.chirps, s.rx,
+                           get_rls_hip_stream(stream), d_in, d_out, d_lut, s.chirps, s.rx,
                            s.vel(), s.rows * s.cols, h, total);
     });
     RLS_HIP_CHECK(hipGetLastError());
