@@ -123,6 +123,26 @@ if(RLS_BUILD_TESTS AND NOT WIN32)
     add_executable(rls_test_vx tests/test_vx_rls.cpp)
     target_compile_definitions(rls_test_vx PRIVATE ENABLE_HIP=${RLS_ENABLE_HIP})
     target_link_libraries(rls_test_vx PRIVATE ${PROJECT_NAME} openvx rls_compute)
+
+    if(RLS_ENABLE_HIP)
+        # HIP-specific test: MIVISIONX_HIP_CU_COUNT must throttle direct-compute kernels.
+        add_executable(test_rls_hip_cu_count tests/test_rls_hip_cu_count.cpp)
+        target_link_libraries(test_rls_hip_cu_count PRIVATE rls_compute)
+
+        # CTest registrations in the RLS module (parent tests/CMakeLists.txt covers GDF tests).
+        enable_testing()
+        add_test(NAME test_rls_hip_cu_count
+                 COMMAND test_rls_hip_cu_count
+                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+
+        # Functional scaling test via rls_bench; the .sh.in template is configured at build time.
+        configure_file(tests/rls_bench_cu_scaling.sh.in ${CMAKE_BINARY_DIR}/bin/rls_bench_cu_scaling.sh @ONLY)
+        file(CHMOD ${CMAKE_BINARY_DIR}/bin/rls_bench_cu_scaling.sh
+              FILE_PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE GROUP_READ GROUP_EXECUTE WORLD_READ WORLD_EXECUTE)
+        add_test(NAME rls_bench_cu_scaling
+                 COMMAND ${CMAKE_BINARY_DIR}/bin/rls_bench_cu_scaling.sh
+                 WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+    endif()
 endif()
 
 # install vx_rls library -- {ROCM_PATH}/lib

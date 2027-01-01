@@ -38,6 +38,9 @@ endif()
 
 project(amd_openvx_extensions)
 
+# Allow extension submodules to register CTest tests in the main project tree.
+enable_testing()
+
 list(APPEND CMAKE_PREFIX_PATH ${ROCM_PATH}/lib/cmake)
 list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/../cmake)
 
