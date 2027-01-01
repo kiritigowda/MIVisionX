@@ -130,7 +130,6 @@ if(RLS_BUILD_TESTS AND NOT WIN32)
         target_link_libraries(test_rls_hip_cu_count PRIVATE rls_compute)
 
         # CTest registrations in the RLS module (parent tests/CMakeLists.txt covers GDF tests).
-        enable_testing()
         add_test(NAME test_rls_hip_cu_count
                  COMMAND test_rls_hip_cu_count
                  WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
@@ -142,6 +141,7 @@ if(RLS_BUILD_TESTS AND NOT WIN32)
         add_test(NAME rls_bench_cu_scaling
                  COMMAND ${CMAKE_BINARY_DIR}/bin/rls_bench_cu_scaling.sh
                  WORKING_DIRECTORY ${CMAKE_BINARY_DIR})
+        set_tests_properties(rls_bench_cu_scaling PROPERTIES DEPENDS rls_bench)
     endif()
 endif()
 

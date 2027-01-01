@@ -34,6 +34,9 @@ THE SOFTWARE.
 #include <string>
 #include <vector>
 
+#include <unistd.h>
+#include <wait.h>
+
 #include <hip/hip_runtime.h>
 
 #include "rls_compute.h"
@@ -126,32 +129,67 @@ static int child_mode(int cu_count, int N, int RX, int R) {
 }
 
 // Invoke this binary in child mode for the given CU count and return the median.
+// Uses fork/exec to avoid shell quoting issues and to keep the child environment clean.
 static double measure_in_child(const char* self, int cu_count, int N, int RX, int R) {
-    char cu_arg[32];
+    char cu_arg[32], n_arg[32], rx_arg[32], r_arg[32];
     std::snprintf(cu_arg, sizeof(cu_arg), "%d", cu_count);
-    char n_arg[32], rx_arg[32], r_arg[32];
     std::snprintf(n_arg, sizeof(n_arg), "%d", N);
     std::snprintf(rx_arg, sizeof(rx_arg), "%d", RX);
     std::snprintf(r_arg, sizeof(r_arg), "%d", R);
 
-    char cmd[1024];
-    std::snprintf(cmd, sizeof(cmd), "\"%s\" run %s %s %s %s", self, cu_arg, n_arg, rx_arg, r_arg);
-
-    std::FILE* pipe = popen(cmd, "r");
-    if (!pipe) {
-        std::fprintf(stderr, "popen failed for CU count %d\n", cu_count);
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        std::fprintf(stderr, "pipe failed for CU count %d\n", cu_count);
         return -1.0;
     }
-    double med = -1.0;
-    char line[256];
-    while (std::fgets(line, sizeof(line), pipe)) {
-        double v;
-        if (std::sscanf(line, "MEDIAN %lf", &v) == 1) med = v;
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        std::fprintf(stderr, "fork failed for CU count %d\n", cu_count);
+        close(pipefd[0]); close(pipefd[1]);
+        return -1.0;
     }
-    const int rc = pclose(pipe);
-    if (rc != 0 || med < 0) {
-        std::fprintf(stderr, "Child measurement failed for CU count %d (rc=%d, median=%.3f)\n",
-                     cu_count, rc, med);
+
+    if (pid == 0) {
+        // Child: set env var, redirect stdout to the pipe, and exec this binary in run mode.
+        close(pipefd[0]);
+        if (dup2(pipefd[1], STDOUT_FILENO) < 0) _exit(1);
+        close(pipefd[1]);
+
+        if (cu_count < 0) {
+            unsetenv("MIVISIONX_HIP_CU_COUNT");
+        } else {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%d", cu_count);
+            setenv("MIVISIONX_HIP_CU_COUNT", buf, 1);
+        }
+
+        execl(self, self, "run", cu_arg, n_arg, rx_arg, r_arg, (char*)nullptr);
+        _exit(1);
+    }
+
+    // Parent: read the child's MEDIAN line.
+    close(pipefd[1]);
+    char line[256];
+    double med = -1.0;
+    FILE* fp = fdopen(pipefd[0], "r");
+    if (fp) {
+        while (std::fgets(line, sizeof(line), fp)) {
+            double v;
+            if (std::sscanf(line, "MEDIAN %lf", &v) == 1) med = v;
+        }
+        std::fclose(fp);
+    } else {
+        close(pipefd[0]);
+    }
+
+    int status;
+    if (waitpid(pid, &status, 0) < 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        std::fprintf(stderr, "Child measurement failed for CU count %d\n", cu_count);
+        return -1.0;
+    }
+    if (med < 0) {
+        std::fprintf(stderr, "Failed to parse median for CU count %d\n", cu_count);
         return -1.0;
     }
     return med;
@@ -160,7 +198,7 @@ static double measure_in_child(const char* self, int cu_count, int N, int RX, in
 int main(int argc, char** argv) {
     // Use a shape large enough to dominate GPU execution time over launch/sync
     // overhead, but small enough to finish quickly on modest GPUs.
-    const int N = 1024, RX = 16, R = 512;
+    const int N = 1024, RX = 16, R = 2048;
 
     // Child mode: invoked as "test_rls_hip_cu_count run <cu> <N> <RX> <R>".
     if (argc > 1 && std::strcmp(argv[1], "run") == 0) {
@@ -186,11 +224,11 @@ int main(int argc, char** argv) {
 
     // Strict monotonicity is ideal; we require a clear trend instead, because
     // tiny GPU timing variations can invert adjacent points.
-    const bool ok = (t2 > 1.50 * t20) && (t10 > 1.10 * t20);
+    const bool ok = (t2 > 1.50 * t20) && (t10 > 1.20 * t20);
     std::printf("\nCU scaling check: %.3f ms (2 MPs) / %.3f ms (20 MPs) = %.2fx, "
                 "%.3f ms (10 MPs) / %.3f ms (20 MPs) = %.2fx\n",
                 t2, t20, t2 / t20, t10, t20, t10 / t20);
-    std::printf("Thresholds: 2 MPs >= 1.50x 20 MPs, 10 MPs >= 1.10x 20 MPs\n");
+    std::printf("Thresholds: 2 MPs >= 1.50x 20 MPs, 10 MPs >= 1.20x 20 MPs\n");
     std::printf("%s\n", ok ? "RLS HIP CU COUNT TEST OK" : "RLS HIP CU COUNT TEST FAILED");
     return ok ? 0 : 1;
 }

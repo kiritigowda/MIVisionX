@@ -8,7 +8,8 @@ if [ ! -x "$BIN" ]; then
 fi
 
 extract() {
-    awk '/median [0-9]+\.[0-9]+ ms/ { for(i=1;i<=NF;i++) if($i=="median") { print $(i+1); exit } }'
+    # Robustly pull the first "median X ms" value from rls_bench output, ignoring color codes.
+    sed -n 's/.*median \([0-9]\+\.[0-9]\+\) ms.*/\1/p' | head -1
 }
 
 N=1024; RX=16; TX=16; R=512; E=4
@@ -16,7 +17,8 @@ FRAMES=20
 
 run() {
     local cus=$1
-    # MIVISIONX_HIP_CU_COUNT is in physical CUs; HIP reports 20 MPs on gfx10+.
+    # MIVISIONX_HIP_CU_COUNT is in physical CUs; HIP multiProcessorCount reports WGP/MP
+    # pairs on gfx10+ (2 CUs per MP), so the requested physical CU count is converted here.
     local hip_mp=$((cus / 2))
     printf '%s' "$(MIVISIONX_HIP_CU_COUNT=$cus "$BIN" doppler hip 0 $FRAMES 0 $N $RX $TX $R $E --io=i16:i16 2>&1 | extract)"
 }
@@ -25,7 +27,7 @@ echo "=== rls_bench CU scaling: N=$N RX=$RX TX=$TX R=$R E=$E i16:i16 ==="
 t2=$(run 4)
 t10=$(run 20)
 t20=$(run 40)
-echo "4 CUs (2 MPs):  $t2 ms"
+echo "4 CUs (2 MPs):   $t2 ms"
 echo "20 CUs (10 MPs): $t10 ms"
 echo "40 CUs (20 MPs): $t20 ms"
 
@@ -33,6 +35,6 @@ awk -v a="$t2" -v b="$t10" -v c="$t20" 'BEGIN {
     if (a + 0 == 0 || b + 0 == 0 || c + 0 == 0) { print "Failed to extract timing"; exit 1 }
     r1 = a / c; r2 = b / c;
     printf "Ratios: %.3f/%.3f/%.3f -> %.2fx / %.2fx\n", a, b, c, r1, r2
-    if (r1 < 1.30 || r2 < 1.05) { print "RLS BENCH CU SCALING FAILED"; exit 1 }
+    if (r1 < 2.00 || r2 < 1.20) { print "RLS BENCH CU SCALING FAILED"; exit 1 }
     print "RLS BENCH CU SCALING OK"
 }'
