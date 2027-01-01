@@ -459,61 +459,102 @@ int resolve_blocks(int requested, long items) {
 // honors MIVISIONX_HIP_CU_COUNT the same way the OpenVX graph scheduler does. This lets the RLS
 // compute API (used by rls_bench, rls_frame_bench, and other direct callers) respect the same
 // CU-limiting env var as graph-scheduled RLS kernels.
+//
+// The cached stream is recreated if the active HIP device changes, so multi-GPU callers that
+// switch devices still get a stream tied to the current device. Failures are logged to stderr.
+struct rls_hip_stream {
+    hipStream_t stream = nullptr;
+    int device = -1;
+    bool limited = false;
+};
+
+static hipStream_t create_cu_limited_stream(const char* env, int dev) {
+    char* end_ptr = nullptr;
+    const long requested_cu = std::strtol(env, &end_ptr, 10);
+    if (end_ptr == env || *end_ptr != '\0' || requested_cu <= 0) {
+        std::fprintf(stderr, "vx_rls: ignoring malformed MIVISIONX_HIP_CU_COUNT='%s'\n", env);
+        return nullptr;
+    }
+
+    hipDeviceProp_t prop;
+    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) {
+        std::fprintf(stderr, "vx_rls: hipGetDeviceProperties failed for device %d\n", dev);
+        return nullptr;
+    }
+
+    int max_mask_bits = prop.multiProcessorCount;
+    if (max_mask_bits <= 0) {
+        std::fprintf(stderr, "vx_rls: device %d reports invalid multiProcessorCount\n", dev);
+        return nullptr;
+    }
+
+    bool wgp_mode = (prop.major >= 10);
+    if (wgp_mode) {
+        const char* wgp_env = std::getenv("GPU_ENABLE_WGP_MODE");
+        if (wgp_env && wgp_env[0]) wgp_mode = (wgp_env[0] != '0');
+    }
+
+    long requested_mask_bits = wgp_mode ? (requested_cu / 2) + (requested_cu % 2 ? 1 : 0) : requested_cu;
+    if (requested_mask_bits < 1) requested_mask_bits = 1;
+    if (requested_mask_bits > max_mask_bits) requested_mask_bits = max_mask_bits;
+
+    size_t mask_words = (max_mask_bits + 31) / 32;
+    std::vector<uint32_t> cu_mask(mask_words, 0);
+    for (int i = 0; i < requested_mask_bits; ++i) cu_mask[i / 32] |= (1u << (i % 32));
+
+    long actual_cu = wgp_mode ? requested_mask_bits * 2 : requested_mask_bits;
+    hipStream_t s;
+    hipError_t err = hipExtStreamCreateWithCUMask(&s, mask_words, cu_mask.data());
+    if (err != hipSuccess) {
+        std::fprintf(stderr,
+                     "vx_rls: hipExtStreamCreateWithCUMask failed on device %d (%s); falling back to all CUs.\n",
+                     dev, hipGetErrorString(err));
+        return nullptr;
+    }
+    std::fprintf(stderr,
+                 "vx_rls: limiting HIP compute stream on device %d to %ld CUs (%ld mask bits) out of %d mask bits\n",
+                 dev, actual_cu, requested_mask_bits, max_mask_bits);
+    return s;
+}
+
 static hipStream_t get_rls_hip_stream(void* stream) {
     if (stream) return (hipStream_t)stream;
-    static hipStream_t internal_stream = []() -> hipStream_t {
-        const char* env = std::getenv("MIVISIONX_HIP_CU_COUNT");
-        if (!env || !env[0]) {
-            hipStream_t s;
-            if (hipStreamCreate(&s) != hipSuccess) return nullptr;
-            return s;
+
+    static rls_hip_stream cached;
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) {
+        std::fprintf(stderr, "vx_rls: hipGetDevice failed; using caller-provided stream is required\n");
+        return nullptr;
+    }
+
+    if (cached.stream != nullptr && cached.device == dev) return cached.stream;
+
+    const char* env = std::getenv("MIVISIONX_HIP_CU_COUNT");
+    hipStream_t s = nullptr;
+    if (env && env[0]) {
+        s = create_cu_limited_stream(env, dev);
+        cached.limited = (s != nullptr);
+    }
+    if (!s) {
+        if (hipStreamCreate(&s) != hipSuccess) {
+            std::fprintf(stderr, "vx_rls: hipStreamCreate failed for device %d\n", dev);
+            cached.stream = nullptr;
+            cached.device = -1;
+            cached.limited = false;
+            return nullptr;
         }
-        char* end_ptr = nullptr;
-        const long requested_cu = std::strtol(env, &end_ptr, 10);
-        if (end_ptr == env || *end_ptr != '\0' || requested_cu <= 0) {
-            hipStream_t s;
-            if (hipStreamCreate(&s) != hipSuccess) return nullptr;
-            return s;
+        cached.limited = false;
+    }
+
+    // Destroy any previously cached stream for a different device before replacing it.
+    if (cached.stream && cached.device != dev) {
+        if (hipStreamDestroy(cached.stream) != hipSuccess) {
+            std::fprintf(stderr, "vx_rls: hipStreamDestroy failed for previous device %d stream\n", cached.device);
         }
-        int dev = 0;
-        hipDeviceProp_t prop;
-        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&prop, dev) != hipSuccess) {
-            hipStream_t s;
-            if (hipStreamCreate(&s) != hipSuccess) return nullptr;
-            return s;
-        }
-        int max_mask_bits = prop.multiProcessorCount;
-        if (max_mask_bits <= 0) {
-            hipStream_t s;
-            if (hipStreamCreate(&s) != hipSuccess) return nullptr;
-            return s;
-        }
-        bool wgp_mode = (prop.major >= 10);
-        if (wgp_mode) {
-            const char* wgp_env = std::getenv("GPU_ENABLE_WGP_MODE");
-            if (wgp_env && wgp_env[0]) wgp_mode = (wgp_env[0] != '0');
-        }
-        long requested_mask_bits = wgp_mode ? (requested_cu / 2) + (requested_cu % 2 ? 1 : 0) : requested_cu;
-        if (requested_mask_bits < 1) requested_mask_bits = 1;
-        if (requested_mask_bits > max_mask_bits) requested_mask_bits = max_mask_bits;
-        size_t mask_words = (max_mask_bits + 31) / 32;
-        std::vector<uint32_t> cu_mask(mask_words, 0);
-        for (int i = 0; i < requested_mask_bits; ++i) cu_mask[i / 32] |= (1u << (i % 32));
-        long actual_cu = wgp_mode ? requested_mask_bits * 2 : requested_mask_bits;
-        hipStream_t s;
-        hipError_t err = hipExtStreamCreateWithCUMask(&s, mask_words, cu_mask.data());
-        if (err != hipSuccess) {
-            fprintf(stderr,
-                    "vx_rls: hipExtStreamCreateWithCUMask failed (%s); falling back to all CUs.\n",
-                    hipGetErrorString(err));
-            if (hipStreamCreate(&s) != hipSuccess) return nullptr;
-            return s;
-        }
-        fprintf(stderr, "vx_rls: limiting HIP compute stream to %ld CUs (%ld mask bits) out of %d mask bits\n",
-                actual_cu, requested_mask_bits, max_mask_bits);
-        return s;
-    }();
-    return internal_stream;
+    }
+    cached.stream = s;
+    cached.device = dev;
+    return cached.stream;
 }
 
 // Calls f(std::integral_constant<int, IN>, std::integral_constant<int, OUT>) for the runtime
