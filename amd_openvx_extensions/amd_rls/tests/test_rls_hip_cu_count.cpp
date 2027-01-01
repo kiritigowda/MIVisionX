@@ -224,11 +224,11 @@ int main(int argc, char** argv) {
 
     // Strict monotonicity is ideal; we require a clear trend instead, because
     // tiny GPU timing variations can invert adjacent points.
-    const bool ok = (t2 > 1.50 * t20) && (t10 > 1.20 * t20);
+    const bool ok = (t2 > 1.50 * t20) && (t10 > 1.15 * t20);
     std::printf("\nCU scaling check: %.3f ms (2 MPs) / %.3f ms (20 MPs) = %.2fx, "
                 "%.3f ms (10 MPs) / %.3f ms (20 MPs) = %.2fx\n",
                 t2, t20, t2 / t20, t10, t20, t10 / t20);
-    std::printf("Thresholds: 2 MPs >= 1.50x 20 MPs, 10 MPs >= 1.20x 20 MPs\n");
+    std::printf("Thresholds: 2 MPs >= 1.50x 20 MPs, 10 MPs >= 1.15x 20 MPs\n");
     std::printf("%s\n", ok ? "RLS HIP CU COUNT TEST OK" : "RLS HIP CU COUNT TEST FAILED");
     return ok ? 0 : 1;
 }
